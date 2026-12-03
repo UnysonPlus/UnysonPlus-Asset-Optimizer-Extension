@@ -5,6 +5,132 @@
 /**
  * Changelog ----------------------------------------------------------------
  *
+ * 1.1.82 - Stop the combined-file cache storing the same bundle thousands of
+ *          times. Two installs had grown to 2.9 GB of combined CSS - 1,073
+ *          files on one of them, every one holding the SAME 1.5 MB of rules.
+ *
+ *          Cause: the cache file was named after a hash of the INPUT list
+ *          (handle, path, mtime, in order), and the input order was not
+ *          stable. ordered_css_handles() appended any candidate the live
+ *          print list had not resolved in whatever order the remembered
+ *          handle map happened to hold, which differs page to page. Those
+ *          leftovers were never printed on the page, so they had no cascade
+ *          position to preserve - the order was arbitrary AND unrepeatable.
+ *          The same stylesheets therefore concatenated in a different order
+ *          on every URL: identical length, identical rules, different bytes,
+ *          so a new filename each time. The per-page purge inherits the
+ *          combined file's name in its own key, so it duplicated to match.
+ *
+ *          Three changes. ordered_css_handles() now orders by the SITE-WIDE
+ *          discovered-handle map (recorded from wp_styles->done, so it is a
+ *          real print order and the same list on every page), then by this
+ *          request's print list for anything newer, then sorted for whatever
+ *          is still unplaced - so one handle set gives one byte-for-byte
+ *          result regardless of which page asked. The file is named after a hash of
+ *          its CONTENT rather than its inputs, so any two pages whose bundles
+ *          come out identical share one file no matter how their recipes
+ *          differed; a bounded signature map keeps the fast path one option
+ *          read rather than a rebuild. And a cache HIT now touches the file,
+ *          because the age-based GC deletes on mtime and a hit used to leave
+ *          it alone - so every bundle in active use was deleted and rebuilt
+ *          once a week, forever.
+ *
+ *          enforce_cache_cap() adds a last-resort ceiling (CACHE_MAX_MB, 256)
+ *          that evicts oldest-first, so the directory can never again march
+ *          toward a hosting quota. Everything there is regenerable, so an
+ *          over-eager eviction costs one rebuild.
+ *
+ * 1.1.81 - Stop the discovered-asset map resurrecting a stylesheet the site no
+ *          longer loads. The map recorded every handle it ever saw and had only
+ *          two ways to forget one: it was admin-only, or its FILE had gone
+ *          (src_is_dead). A theme that calls wp_dequeue_style() on an asset
+ *          leaves the file exactly where it was, so neither test fired and the
+ *          combiner kept folding that CSS into every bundle. The effect is not
+ *          cosmetic: the resurrected stylesheet re-enters the cascade and can
+ *          outrank the theme that deliberately dropped it, which is how a child
+ *          theme that unloads its parent's CSS loses its own page layout.
+ *
+ *          Each handle now carries a day stamp, refreshed by any page view that
+ *          enqueues it, and the combiner ignores one unseen for 14 days. Only a
+ *          handle nothing enqueues any more can age out; a seasonal one is
+ *          refreshed the next time its page is viewed. Pruning is the safe
+ *          direction to err in - a handle left out of the bundle simply prints
+ *          its own link tag again (the tag suppressor only blanks handles that
+ *          were actually absorbed) and the next shutdown sweep restores it, so
+ *          an over-eager prune costs one uncombined request while never pruning
+ *          cost a broken cascade. Existing installs are stamped on first run, so
+ *          an upgrade never evicts a handle it has not had a chance to see, and
+ *          Re-scan the frontend clears the stamps with the maps.
+ *
+ *          The settings screen also stops telling people to re-scan by visiting
+ *          ?fw_asset_optimizer_discover=1. That never worked from a browser: the
+ *          value must be a single-use token minted by discover_handles(), and
+ *          all it does is set DONOTCACHEPAGE for the loopback crawl (ungated it
+ *          would be a free cache-buster). The three places that said so now
+ *          point at the Re-scan the frontend button, which is what re-scans.
+ *
+ * 1.1.80 - Safer-but-faster defaults, so activating the extension is worth
+ *          something before anyone opens its settings. Now on by default:
+ *          Serve WebP images, Generate missing image sizes, Preload the hero
+ *          image, Inline small leftover stylesheets, Defer combined script, and
+ *          Instant navigation set to Prefetch with Moderate eagerness (it was
+ *          Auto, which leaves the decision to WordPress).
+ *
+ *          The test for a default was not "is it fastest" but "can it silently
+ *          change how a page looks on a site nobody has checked". Each of the
+ *          above fails that test safely: WebP keeps the originals and discards a
+ *          copy that comes out larger, generating sizes only adds files, the
+ *          hero preload changes fetch order and nothing else, inlining a small
+ *          stylesheet replaces the link tag at its own offset so the cascade
+ *          position is unchanged, Defer asks WordPress per script and WordPress
+ *          refuses wherever deferring would be wrong, and Prefetch fetches HTML
+ *          without running any of it.
+ *
+ *          Deliberately still off, because each one CAN change a page silently
+ *          and wants a look first: Remove unused CSS, Inline the first screen's
+ *          CSS, Move late CSS into the head, Drop admin-only stylesheets. Also
+ *          off: Serve AVIF images (it runs a background job over the whole media
+ *          library, which should be asked for), Browser cache for static files
+ *          (it writes to wp-content/.htaccess), Load below-the-fold images early
+ *          (it spends bandwidth and makes the audit score slightly worse), and
+ *          Record which script each line came from (a diagnostic).
+ *
+ *          A site that has ever saved the Asset Optimizer settings keeps exactly
+ *          what it saved - the stored value wins over the default. These apply
+ *          to a fresh activation, and to a site that activated the extension and
+ *          never opened its settings screen.
+ *
+ * 1.1.78 - New: "Serve AVIF images". AVIF beats WebP by a useful margin - on a
+ *          measured photograph, JPEG q82 was 100.8 KB, WebP q80 61.0 KB and AVIF
+ *          q60 43.9 KB, so 28% under the WebP - and on a real page the six images
+ *          it shows went from 737 KB to 355 KB, 52% less.
+ *
+ *          It is built differently from "Serve WebP images", and deliberately so.
+ *          WebP converts a few copies while a page renders because it encodes in
+ *          about 65 ms. AVIF took 1,787 ms for the same image, roughly 27 times
+ *          longer, so the same approach would add about seven seconds to one
+ *          visitor's page load. Nothing is therefore encoded during a page view or
+ *          during an upload: both paths only enqueue. A WP-Cron job converts for
+ *          about twelve seconds every five minutes, taking the queue first, then
+ *          the theme's responsive crops (which belong to no attachment and are most
+ *          of what a builder page actually shows), then walking the media library
+ *          with a cursor. `wp fw-ao avif` does a large library at once. The front
+ *          end only ever serves a copy that already exists.
+ *
+ *          Serving is through a <picture> element rather than by swapping the URL
+ *          the way WebP does: AVIF support is not universal (Safari only added it
+ *          in 16.4), so a swapped URL would hand an AVIF to a browser that cannot
+ *          show it. <picture> lets the browser choose, and the HTML is identical
+ *          for every visitor, so the page stays safe behind a cache or CDN -
+ *          unlike deciding from the request's Accept header. An <img> already
+ *          inside a <picture>, or one whose srcset is only partly converted, is
+ *          left alone. Measured cost of the extra buffer pass: 17 ms per render.
+ *
+ *          Needs PHP 8.1+ with GD built against libavif, or ImageMagick with AVIF
+ *          support; the settings screen says so when the server cannot do it. A
+ *          copy that is not smaller than the file it would replace is discarded -
+ *          with WebP also on, it has to beat the WebP, not the original.
+ *
  * 1.1.76 - CSS combining scope now defaults to Site-wide instead of Per-page.
  *          Per-page builds a separate stylesheet for every page, so a visitor who
  *          looks at four pages downloads four stylesheets that are largely the same
@@ -440,7 +566,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.1.76';
+$manifest['version']    = '1.1.82';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;

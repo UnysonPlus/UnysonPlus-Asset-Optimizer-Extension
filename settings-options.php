@@ -161,20 +161,20 @@ foreach ( $known_js as $handle => $src ) {
 // ---- Intro copy ----
 if ( empty( $css_choices ) ) {
 	$css_intro = '<p>'
-		. esc_html__( 'No stylesheets could be detected from a homepage fetch. This usually means the homepage is being served from a full-page cache (e.g. WP Engine). Open the site in a private window with the query arg ?fw_asset_optimizer_discover=1 to force a fresh render, then return here and refresh.', 'fw' )
+		. esc_html__( 'No stylesheets could be detected from a homepage fetch. This usually means the homepage is being served from a full-page cache (e.g. WP Engine). Use the Re-scan the frontend button above to crawl the site again, then refresh this page.', 'fw' )
 		. '</p>';
 } else {
 	$css_intro = '<p>'
 		. esc_html__( 'Every stylesheet detected on the frontend is listed below and checked by default. Uncheck any stylesheet you do NOT want merged into the combined file — those will keep loading on their own.', 'fw' )
 		. '</p>'
 		. '<p style="opacity:.75;">'
-		. esc_html__( 'Tip: to re-scan the frontend (after activating a new plugin or theme), visit any page with ?fw_asset_optimizer_discover=1 appended to the URL.', 'fw' )
+		. esc_html__( 'Tip: after activating a new plugin or theme, use the Re-scan the frontend button above. It also drops any stylesheet the site has stopped loading.', 'fw' )
 		. '</p>';
 }
 
 if ( empty( $js_choices ) ) {
 	$js_intro = '<p>'
-		. esc_html__( 'No combinable scripts have been detected yet. Visit any page with ?fw_asset_optimizer_discover=1 appended to the URL to force a fresh scan, then return here and refresh.', 'fw' )
+		. esc_html__( 'No combinable scripts have been detected yet. Use the Re-scan the frontend button above to crawl the site again, then refresh this page.', 'fw' )
 		. '</p>';
 } else {
 	$js_intro = '<p>'
@@ -192,6 +192,14 @@ if ( class_exists( 'FW_Extension_Asset_Optimizer' ) && ! FW_Extension_Asset_Opti
 	$fw_ao_static_cache_desc = '<strong>' . esc_html__( 'This server does not use .htaccess, so this switch cannot apply the rule itself.', 'fw' ) . '</strong> '
 		. esc_html__( 'Add the equivalent to your server config instead:', 'fw' )
 		. '<pre style="white-space:pre-wrap;margin:6px 0">' . esc_html( FW_Extension_Asset_Optimizer::static_cache_nginx_snippet() ) . '</pre>';
+}
+
+// AVIF encoding needs PHP 8.1+ with GD built against libavif, or ImageMagick with AVIF
+// support, and plenty of hosting has neither. Say so on the screen rather than letting
+// the switch look like it works and quietly do nothing.
+$fw_ao_avif_desc = '';
+if ( class_exists( 'FW_AO_Avif' ) && ! FW_AO_Avif::supported() ) {
+	$fw_ao_avif_desc = '<strong>' . esc_html( FW_AO_Avif::unsupported_reason() ) . '</strong><br><br>';
 }
 
 $options = array(
@@ -233,8 +241,9 @@ $options = array(
 								'desc'    => __( 'Site-wide (default): one shared stylesheet built from every stylesheet discovered across the site, reused on every page. A visitor who looks at more than one page downloads it once and the browser serves the rest from cache, so only the first page pays for it. Per-page: each page combines ONLY the stylesheets it actually uses into its own file — smaller on any single page, in exact document order, and it scores better on the “unused CSS” audits because a one-page test never sees the saving a shared bundle is for. Prefer per-page when most visitors land on one page and leave. JavaScript is always combined per-page.', 'fw' ),
 								'no-validate' => true,
 								'choices' => array(
-									'per_page' => __( 'Per-page (each page combines its own CSS)', 'fw' ),
+									// The default comes first, as in every other select on this screen.
 									'site'     => __( 'Site-wide (one shared bundle — default)', 'fw' ),
+									'per_page' => __( 'Per-page (each page combines its own CSS)', 'fw' ),
 								),
 								'value'   => 'site',
 							),
@@ -271,7 +280,7 @@ $options = array(
 								'type'  => 'switch',
 								'label' => __( 'Inline small leftover stylesheets', 'fw' ),
 								'desc'  => __( 'Combining cannot reach every stylesheet. Some elements load their styling only on the pages that use it — which is the right thing to do, and it leaves those files outside the bundle. Each one is then its own request that the browser waits for before drawing, and at a kilobyte apiece the waiting, not the downloading, is the whole cost. On a measured page four such files of about a kilobyte each were holding up the first paint by an estimated 380&nbsp;ms between them. This puts their contents straight into the page where the link was, so they cost nothing to fetch. Only small files are moved, with a limit on the total per page, and anything scoped to a particular medium such as print is left alone. Independent of <em>CSS delivery</em> — it tidies up whatever is left over after the rest has been bundled.', 'fw' ),
-								'value' => false,
+								'value' => true,
 							),
 							'js_source_map' => array(
 								'type'  => 'switch',
@@ -295,7 +304,7 @@ $options = array(
 								'type'  => 'switch',
 								'label' => __( 'Preload the hero image', 'fw' ),
 								'desc'  => __( 'Tell the browser about the page\'s main image straight away, instead of leaving it to find it after the stylesheet has downloaded and the layout is built. This does not make anything smaller — it changes the <em>order</em> things are fetched, which is usually where a slow "largest contentful paint" actually comes from. The hero is taken to be the first reasonably-sized image after your header, skipping logos and icons. Lazy images are deliberately <em>included</em> in that search, because the page builder marks every image lazy &mdash; including the one in your hero, which is exactly the element the score is measured on. Its <code>loading="lazy"</code> is removed. If no suitable image is found, nothing is added.', 'fw' ),
-								'value' => false,
+								'value' => true,
 							),
 							'webp_quality' => array(
 								'type'       => 'slider',
@@ -323,13 +332,30 @@ $options = array(
 								'type'  => 'switch',
 								'label' => __( 'Generate missing image sizes', 'fw' ),
 								'desc'  => __( 'Make the in-between sizes for images that do not have them, so the browser can pick a file that suits the space it is filling rather than always taking the full-size original. Images imported by the Site Converter are the usual case: it generates only two sizes on purpose, because resizing is the slowest part of a conversion. On a measured page the result was a 1024-pixel-wide slot downloading the 1440-wide original at 91.9 KB; with the missing sizes in place the browser took the 1024-wide file at 67.7 KB instead &mdash; <strong>26% less for exactly the same picture</strong>. The work is done a little at a time as pages are viewed (one image per view), so nothing stalls, and a busy page catches up over its next few visits. An image that cannot be processed is marked and not retried.', 'fw' ),
-								'value' => false,
+								'value' => true,
 							),
 							'webp_images' => array(
 								'type'  => 'switch',
 								'label' => __( 'Serve WebP images', 'fw' ),
 								'desc'  => __( 'Make a WebP copy of every uploaded JPG / PNG (and each of its sizes and crops) and show visitors the WebP instead: usually 25–80% smaller for the same look. The originals are kept untouched, so turning this off simply goes back to them. Existing images are converted gradually as pages are viewed.', 'fw' ),
+								'value' => true,
+							),
+							'avif_images' => array(
+								'type'  => 'switch',
+								'label' => __( 'Serve AVIF images', 'fw' ),
+								'desc'  => $fw_ao_avif_desc . __( 'Also make an AVIF copy of every image and offer it to browsers that can show it: on a measured photograph, JPEG at quality 82 was 100.8&nbsp;KB, WebP at 80 was 61.0&nbsp;KB and <strong>AVIF at 60 was 43.9&nbsp;KB</strong> &mdash; 28% under the WebP, so it is worth having even with <em>Serve WebP images</em> already on. The two work together: where an AVIF copy exists the browser takes it, where it does not the WebP is used, and where neither exists the original is. <strong>Conversion runs in the background, not as pages are viewed</strong>, and that difference is deliberate: AVIF took 1,787&nbsp;ms to encode against WebP\'s 65&nbsp;ms, about 27 times longer, so doing it during a page view the way WebP does would add roughly seven seconds to a visitor\'s load. Instead new uploads are queued, a job every five minutes converts for about twenty seconds, and the front end only ever serves a copy that already exists &mdash; so a site catches up over hours and nobody waits for it. Images are served through a <code>&lt;picture&gt;</code> element rather than by swapping the URL, because AVIF support is not universal the way WebP\'s is (Safari only added it in 16.4); the browser chooses, and the HTML stays the same for everyone so the page is still safe to cache. To convert a large library now instead of waiting, run <code>wp fw-ao avif</code>. Your originals are never touched.', 'fw' ),
 								'value' => false,
+							),
+							'avif_quality' => array(
+								'type'       => 'slider',
+								'label'      => __( 'AVIF quality', 'fw' ),
+								'desc'       => __( 'How hard to compress the AVIF copies. <strong>AVIF numbers are not JPEG or WebP numbers</strong> &mdash; 60 here looks roughly like WebP at 80, which is why the default sits lower rather than matching it. 60 is the default and a safe place to stay. Changing this marks the copies already on disk out of date; the background job re-makes them over its next few runs, so the change appears gradually. Only applies where the AVIF copy actually comes out smaller than the file it would replace &mdash; with <em>Serve WebP images</em> on, that means it has to beat the WebP, not the original.', 'fw' ),
+								'value'      => 60,
+								'properties' => array(
+									'min'  => 30,
+									'max'  => 90,
+									'step' => 1,
+								),
 							),
 							'static_cache_headers' => array(
 								'type'  => 'switch',
@@ -349,12 +375,13 @@ $options = array(
 								'desc'    => __( 'Load the next page <em>before</em> it is clicked. Hover or begin a click on an internal link and the browser quietly fetches that page in the background, so the click lands on something already in memory — the trick that makes a React site feel instant, applied to a normal WordPress site. <strong>Prefetch</strong> fetches the HTML only; nothing on the page runs, so it is safe on any site and is the right first choice. <strong>Prerender</strong> goes further and renders the page completely in a hidden tab, which can make a click feel like it took no time at all — but the page really does run, so its scripts execute, its scroll animations may start and finish unseen, and analytics can count a visit nobody made. Test prerender before relying on it, especially with scroll-triggered motion. <strong>Auto</strong> leaves the decision to WordPress, which currently prefetches conservatively. Only Chromium browsers act on this today; Safari and Firefox simply navigate as they always did, so there is no downside to leaving it on. WordPress switches the whole feature off for logged-in users and for sites without pretty permalinks, so you will not see it while editing — check it in a logged-out window.', 'fw' ),
 								'no-validate' => true,
 								'choices' => array(
-									'auto'      => __( 'Auto — leave it to WordPress (default)', 'fw' ),
-									'prefetch'  => __( 'Prefetch — fetch the next page early (safe)', 'fw' ),
+									// The default comes first, as in every other select on this screen.
+									'prefetch'  => __( 'Prefetch — fetch the next page early (default, safe)', 'fw' ),
 									'prerender' => __( 'Prerender — render it fully in advance (fastest; test first)', 'fw' ),
+									'auto'      => __( 'Auto — leave it to WordPress', 'fw' ),
 									'off'       => __( 'Off — never speculate', 'fw' ),
 								),
-								'value'   => 'auto',
+								'value'   => 'prefetch',
 							),
 							'speculative_eagerness' => array(
 								'type'    => 'select',
@@ -362,12 +389,12 @@ $options = array(
 								'desc'    => __( 'How keen the browser should be. <strong>Conservative</strong> waits until the mouse goes down on a link — the click is already happening, so almost nothing is wasted, and it still removes most of the wait. <strong>Moderate</strong> starts after the pointer rests on a link for about 200ms, which usually means the page is ready by the time the click registers. <strong>Eager</strong> starts as soon as a link looks likely, which is the fastest and also the most wasteful: every page fetched and not visited is bandwidth your host paid for, and with <em>Prerender</em> it is a full page render too. Start conservative, move to moderate if you want more, and keep eager for small sites with few outgoing links. The browser caps how many speculations it runs at once regardless of what you ask for.', 'fw' ),
 								'no-validate' => true,
 								'choices' => array(
-									'auto'         => __( 'Auto — leave it to WordPress (default)', 'fw' ),
+									'auto'         => __( 'Auto — leave it to WordPress', 'fw' ),
 									'conservative' => __( 'Conservative — on mouse-down', 'fw' ),
-									'moderate'     => __( 'Moderate — after a short hover', 'fw' ),
+									'moderate'     => __( 'Moderate — after a short hover (default)', 'fw' ),
 									'eager'        => __( 'Eager — as soon as a link looks likely', 'fw' ),
 								),
-								'value'   => 'auto',
+								'value'   => 'moderate',
 							),
 							'speculative_skip_sensitive' => array(
 								'type'  => 'switch',
@@ -452,7 +479,7 @@ $options = array(
 								'type'  => 'switch',
 								'label' => __( 'Defer combined script', 'fw' ),
 								'desc'  => __( 'Add the `defer` attribute to the combined bundle so it loads without blocking page render. Safe because the bundle is self-contained and dependency-ordered. Leave off if you notice timing issues with scripts left out of the bundle.', 'fw' ),
-								'value' => false,
+								'value' => true,
 							),
 							'js_minify' => array(
 								'type'  => 'switch',

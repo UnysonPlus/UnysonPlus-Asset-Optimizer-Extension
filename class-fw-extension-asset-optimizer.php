@@ -5,6 +5,8 @@
 // Standalone, dependency-free CSS/JS minifiers (extracted for testability).
 require_once __DIR__ . '/includes/class-fw-ao-minifier.php';
 require_once __DIR__ . '/includes/class-fw-ao-webp.php';
+require_once __DIR__ . '/includes/class-fw-ao-avif.php';
+require_once __DIR__ . '/includes/class-fw-ao-avif-cli.php';
 require_once __DIR__ . '/includes/class-fw-ao-subsizes.php';
 require_once __DIR__ . '/includes/class-fw-ao-purger.php';
 require_once __DIR__ . '/includes/class-fw-ao-speculation.php';
@@ -23,6 +25,15 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	const PAGE_HANDLES_PREFIX      = 'fw_ao_pg_';
 	const PAGE_HANDLES_MAX         = 120;
 	const DISCOVERY_TOKEN_PREFIX   = 'fw_ao_discover_';
+	const SIGMAP_CSS_OPTION        = 'fw_ext_asset_optimizer_css_sigmap';
+	const SIGMAP_JS_OPTION         = 'fw_ext_asset_optimizer_js_sigmap';
+	const SIGMAP_MAX               = 400;
+	// Hard ceiling on the combined-file cache directory, in megabytes.
+	const CACHE_MAX_MB             = 256;
+	const SEEN_CSS_OPTION          = 'fw_ext_asset_optimizer_css_handles_seen';
+	const SEEN_JS_OPTION           = 'fw_ext_asset_optimizer_js_handles_seen';
+	// Days a discovered handle may go unseen before it is dropped from the map.
+	const HANDLE_STALE_DAYS        = 14;
 	const MIGRATION_OPTION         = 'fw_ext_asset_optimizer_migrated_v1';
 	const AUTOLOAD_FIX_OPTION      = 'fw_ext_asset_optimizer_autoload_v2';
 	const ACTION_CLEAR_CACHE       = 'fw_asset_optimizer_clear_cache';
@@ -121,6 +132,17 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( ! empty( $this->general_setting( 'webp_images', false ) ) ) {
 			FW_AO_Webp::init();
 		}
+		// Serve AVIF images (opt-in). Unlike WebP this NEVER encodes during a request -
+		// AVIF is ~27x slower to encode, so conversion runs on cron instead and the front
+		// end only serves copies that already exist. See FW_AO_Avif's header.
+		if ( ! empty( $this->general_setting( 'avif_images', false ) ) ) {
+			FW_AO_Avif::init();
+		} else {
+			// Switched off: stop the background job rather than leaving it scheduled.
+			if ( is_admin() && wp_next_scheduled( FW_AO_Avif::CRON_HOOK ) ) {
+				FW_AO_Avif::deactivate();
+			}
+		}
 
 		// Instant navigation (opt-in via the mode setting; 'auto' leaves core alone).
 		// Registered in every context because the filters it adds are only consulted
@@ -186,7 +208,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		// One buffer, several passes. Purging and the LCP preload both need the
 		// finished HTML, so they share a single ob_start rather than nesting two.
 		if ( $this->purge_enabled() || $this->preload_lcp_enabled() || $this->hoist_styles_enabled()
-			|| $this->critical_css_enabled() || $this->inline_small_css_enabled() ) {
+			|| $this->critical_css_enabled() || $this->inline_small_css_enabled()
+			|| $this->avif_enabled() ) {
 			add_action( 'template_redirect', array( $this, 'start_purge_buffer' ), 1 );
 		}
 
@@ -765,9 +788,12 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	/**
 	 * Public purge hook target. Fired when the active asset set can change
 	 * (theme switch, plugin (de)activation, any upgrade). Clears the cached
-	 * bundles so the next request rebuilds them against the new asset set; the
-	 * discovered lists self-heal via src_is_dead() + the shutdown sweeps, so we
-	 * leave them in place to avoid an "uncombined" window.
+	 * bundles so the next request rebuilds them against the new asset set. The
+	 * discovered lists are left in place to avoid an "uncombined" window; they
+	 * self-heal instead via src_is_dead() (the file went away) and the
+	 * HANDLE_STALE_DAYS stamp (nothing enqueues it any more - see
+	 * touch_seen_handles()), so a handle this event orphans is dropped without
+	 * costing every page an uncombined render right now.
 	 *
 	 * @internal
 	 */
@@ -1060,7 +1086,34 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( $this->preload_lcp_enabled() ) {
 			$html = $this->preload_lcp_image( $html );
 		}
+		// Last: wrap images in <picture> so an existing AVIF copy is offered first.
+		// Runs after the others so it sees the final set of <img> tags.
+		if ( $this->avif_enabled() ) {
+			$html = FW_AO_Avif::filter_buffer( $html );
+		}
 		return $html;
+	}
+
+	/** Is AVIF serving switched on, and is this a request it should touch? */
+	private function avif_enabled() {
+		if ( empty( $this->general_setting( 'avif_images', false ) ) || ! FW_AO_Avif::supported() ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
+	}
+
+	/**
+	 * The AVIF encoder quality from the settings.
+	 *
+	 * Public because FW_AO_Avif reads it, exactly as webp_quality_setting() is.
+	 *
+	 * @return int
+	 */
+	public function avif_quality_setting() {
+		return (int) $this->general_setting( 'avif_quality', 0 );
 	}
 
 	/** Is leftover-stylesheet inlining switched on, and is this a request it should touch? */
@@ -2131,6 +2184,14 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		delete_option( self::KNOWN_JS_HANDLES_OPTION );
 		wp_cache_delete( self::KNOWN_CSS_HANDLES_OPTION, 'options' );
 		wp_cache_delete( self::KNOWN_JS_HANDLES_OPTION, 'options' );
+		delete_option( self::SIGMAP_CSS_OPTION );
+		delete_option( self::SIGMAP_JS_OPTION );
+		wp_cache_delete( self::SIGMAP_CSS_OPTION, 'options' );
+		wp_cache_delete( self::SIGMAP_JS_OPTION, 'options' );
+		delete_option( self::SEEN_CSS_OPTION );
+		delete_option( self::SEEN_JS_OPTION );
+		wp_cache_delete( self::SEEN_CSS_OPTION, 'options' );
+		wp_cache_delete( self::SEEN_JS_OPTION, 'options' );
 
 		// A changed list usually means a changed bundle - drop stale files too,
 		// and forget what each page remembered about its own handles.
@@ -2254,6 +2315,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 				unset( $known[ $handle ] );
 			}
 		}
+		$known = $this->prune_stale_handles( $known, self::SEEN_CSS_OPTION );
 		return $this->known_css_cache = $known;
 	}
 	/** @var array|null Per-request cache for get_known_css_handles(). */
@@ -2272,6 +2334,108 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	 * @param string $src
 	 * @return bool
 	 */
+	/**
+	 * Records that these handles were seen on this request, and seeds a stamp
+	 * for any mapped handle that has none yet.
+	 *
+	 * The discovered map only ever grew: once a handle was recorded it stayed
+	 * forever, because the only pruning signals were "admin-only" and
+	 * src_is_dead() (the FILE is gone). A stylesheet the site stops enqueueing -
+	 * a theme that calls wp_dequeue_style() on its parent, a plugin that drops
+	 * an asset - keeps its file on disk, so neither signal fires and the bundle
+	 * goes on shipping CSS no page asks for. That is not cosmetic: the resurrected
+	 * stylesheet re-enters the cascade and can override the live theme.
+	 *
+	 * A date stamp per handle gives the missing signal. Any page view that
+	 * enqueues a handle refreshes it, so only a handle nothing enqueues any more
+	 * ages out. Stamps are day-resolution and written only when they change, so
+	 * a busy site writes this option once a day, not once a request.
+	 *
+	 * @param string   $option  Seen-map option name.
+	 * @param string[] $handles Handles seen on this request.
+	 * @param array    $known   The handle => src map just persisted.
+	 */
+	private function touch_seen_handles( $option, $handles, $known ) {
+		$seen = get_option( $option, array() );
+		if ( ! is_array( $seen ) ) {
+			$seen = array();
+		}
+
+		$today   = (int) floor( time() / DAY_IN_SECONDS );
+		$changed = false;
+
+		foreach ( $handles as $handle ) {
+			if ( ! array_key_exists( $handle, $known ) ) {
+				continue; // not something we kept (backend, src-less, the bundle itself)
+			}
+			if ( ! isset( $seen[ $handle ] ) || (int) $seen[ $handle ] !== $today ) {
+				$seen[ $handle ] = $today;
+				$changed         = true;
+			}
+		}
+
+		// Seed anything already in the map but never stamped - an install
+		// upgrading into this code. Ageing starts now rather than retroactively,
+		// so an upgrade never prunes a handle it has not had a chance to see.
+		foreach ( $known as $handle => $src ) {
+			if ( ! isset( $seen[ $handle ] ) ) {
+				$seen[ $handle ] = $today;
+				$changed         = true;
+			}
+		}
+
+		// Drop stamps for handles no longer mapped, so this option cannot grow
+		// without bound as handles come and go.
+		foreach ( $seen as $handle => $day ) {
+			if ( ! array_key_exists( $handle, $known ) ) {
+				unset( $seen[ $handle ] );
+				$changed = true;
+			}
+		}
+
+		if ( $changed ) {
+			update_option( $option, $seen, false ); // frontend-only data, never autoload
+			wp_cache_delete( $option, 'options' );
+		}
+	}
+
+	/**
+	 * Drops handles that have gone unseen for HANDLE_STALE_DAYS.
+	 *
+	 * Pruning is deliberately safe to get wrong in the generous direction: a
+	 * handle removed here is simply absent from the bundle, and
+	 * suppress_absorbed_css_tag() only blanks the <link> of a handle that WAS
+	 * absorbed - so a page that still enqueues it prints its own tag as usual
+	 * and the next shutdown sweep puts it straight back. The cost of an
+	 * over-eager prune is one uncombined request; the cost of never pruning is
+	 * the stale-override bug above.
+	 *
+	 * @param array  $known  handle => src.
+	 * @param string $option Seen-map option name.
+	 * @return array
+	 */
+	private function prune_stale_handles( $known, $option ) {
+		if ( empty( $known ) ) {
+			return $known;
+		}
+		$seen = get_option( $option, array() );
+		if ( ! is_array( $seen ) || empty( $seen ) ) {
+			return $known; // nothing stamped yet - nothing has aged
+		}
+
+		$cutoff = (int) floor( time() / DAY_IN_SECONDS ) - (int) self::HANDLE_STALE_DAYS;
+
+		foreach ( $known as $handle => $src ) {
+			// An unstamped handle is new, not stale; touch_seen_handles() seeds
+			// it at the next shutdown.
+			if ( isset( $seen[ $handle ] ) && (int) $seen[ $handle ] < $cutoff ) {
+				unset( $known[ $handle ] );
+			}
+		}
+
+		return $known;
+	}
+
 	private function src_is_dead( $src ) {
 		if ( ! is_string( $src ) || $src === '' ) {
 			return false; // inline-only / src-less handle - keep
@@ -2978,6 +3142,28 @@ JS;
 		$set     = array_flip( $candidates );
 		$ordered = array();
 
+		// 1. The SITE-WIDE recorded print order first.
+		//
+		// This has to be page-independent or the bundle is not reproducible.
+		// Using this request's print list looks right and is not: the same
+		// handle arrives at a different position depending on whether THIS page
+		// printed it (early, in to_do) or merely remembered it (late, appended).
+		// Every page then concatenated the same stylesheets in a different
+		// order - same rules, same length, different bytes - so each URL minted
+		// its own copy of an identical bundle.
+		//
+		// The discovered-handle map is recorded from $wp_styles->done, which IS
+		// real frontend print order (see remember_all_seen_css_handles), and it
+		// is the same list on every page. So it gives a genuine cascade order
+		// that is also stable, which is exactly what the cache needs.
+		foreach ( array_keys( $this->get_known_css_handles() ) as $handle ) {
+			if ( isset( $set[ $handle ] ) && ! isset( $ordered[ $handle ] ) ) {
+				$ordered[ $handle ] = true;
+			}
+		}
+
+		// 2. Anything the map has not recorded yet - a handle first seen on this
+		//    request - in this request's resolved print order.
 		if ( $wp_styles instanceof WP_Styles ) {
 			$wp_styles->all_deps( $wp_styles->queue );
 			foreach ( (array) $wp_styles->to_do as $handle ) {
@@ -2987,11 +3173,16 @@ JS;
 			}
 		}
 
-		// Append any candidates not resolved above, in their original order.
+		// 3. Whatever is still unplaced, sorted, so the tail is deterministic too.
+		$leftovers = array();
 		foreach ( $candidates as $handle ) {
 			if ( ! isset( $ordered[ $handle ] ) ) {
-				$ordered[ $handle ] = true;
+				$leftovers[] = $handle;
 			}
+		}
+		sort( $leftovers, SORT_STRING );
+		foreach ( $leftovers as $handle ) {
+			$ordered[ $handle ] = true;
 		}
 
 		return array_keys( $ordered );
@@ -3113,9 +3304,12 @@ JS;
 
 	/**
 	 * Hook target: at shutdown, sweep $wp_styles for every handle that was
-	 * registered, enqueued, or printed during this request and remember them
-	 * all. This catches handles that bypassed any earlier capture - including
-	 * page-builder shortcodes that enqueue their CSS during render.
+	 * enqueued or printed during this request and remember them all. This catches
+	 * handles that bypassed any earlier capture - including page-builder
+	 * shortcodes that enqueue their CSS during render.
+	 *
+	 * Reads `done` + `queue` only, never `registered`: a handle a theme or plugin
+	 * registered and then deliberately dequeued must NOT be recorded as wanted.
 	 *
 	 * @internal
 	 */
@@ -3316,6 +3510,8 @@ JS;
 			wp_cache_delete( self::KNOWN_CSS_HANDLES_OPTION, 'options' );
 			$this->known_css_cache = null; // invalidate the per-request memo
 		}
+
+		$this->touch_seen_handles( self::SEEN_CSS_OPTION, $handles, $known );
 	}
 
 	/**
@@ -3466,6 +3662,7 @@ JS;
 				unset( $known[ $handle ] );
 			}
 		}
+		$known = $this->prune_stale_handles( $known, self::SEEN_JS_OPTION );
 		return $this->known_js_cache = $known;
 	}
 
@@ -3923,6 +4120,8 @@ JS;
 			wp_cache_delete( self::KNOWN_JS_HANDLES_OPTION, 'options' );
 			$this->known_js_cache = null; // invalidate the per-request memo
 		}
+
+		$this->touch_seen_handles( self::SEEN_JS_OPTION, $handles, $known );
 	}
 
 	/**
@@ -3962,6 +4161,10 @@ JS;
 		$fileurl  = $url_base . '/' . $filename;
 
 		if ( file_exists( $filepath ) && filesize( $filepath ) > 0 ) {
+			// Touch on a cache HIT so the age-based GC cannot evict a bundle that
+			// is still being served. Without this every live bundle was deleted
+			// and rebuilt once its mtime passed the TTL, however busy the site.
+			@touch( $filepath );
 			return $fileurl;
 		}
 
@@ -4156,18 +4359,25 @@ JS;
 		// 'fmt' token participates in the hash so changing the output format
 		// (e.g. enabling minification) invalidates previously cached files and
 		// forces a one-time regeneration.
-		$signature = array( 'fmt:min2' );
+		// min3: url() rebasing became root-relative for this site's own files (see
+		// resolve_relative_url()), so files written with an http:// base are rebuilt.
+		$signature = array( 'fmt:min3' );
 		foreach ( $items as $item ) {
 			$signature[] = $item['handle'] . '|' . $item['path'] . '|' . filemtime( $item['path'] );
 		}
-		$hash = substr( md5( implode( "\n", $signature ) ), 0, 12 );
+		$sig = substr( md5( implode( "\n", $signature ) ), 0, 12 );
 
-		$filename = 'combined-' . $hash . '.css';
-		$filepath = $dir . '/' . $filename;
-		$fileurl  = $url_base . '/' . $filename;
-
-		if ( file_exists( $filepath ) && filesize( $filepath ) > 0 ) {
-			return $fileurl;
+		// Fast path: this exact input list produced a file before. Touch it so
+		// the age-based GC cannot evict a bundle that is still being served - a
+		// cache HIT used to leave mtime alone, so every live bundle was deleted
+		// and rebuilt once a week.
+		$mapped = $this->sigmap_get( self::SIGMAP_CSS_OPTION, $sig );
+		if ( $mapped !== '' ) {
+			$mapped_path = $dir . '/' . $mapped;
+			if ( file_exists( $mapped_path ) && filesize( $mapped_path ) > 0 ) {
+				@touch( $mapped_path );
+				return $url_base . '/' . $mapped;
+			}
 		}
 
 		$imports = array();
@@ -4222,10 +4432,24 @@ JS;
 
 		$output = FW_AO_Minifier::css( $output );
 
-		if ( file_put_contents( $filepath, $output, LOCK_EX ) === false ) {
+		// Name the file after its CONTENT, not after the input list that made
+		// it, so pages whose bundles come out identical share ONE file. Keying
+		// on the inputs meant a different handle ORDER - the same stylesheets
+		// concatenated differently - produced a new name for byte-equivalent
+		// CSS, and a real site ended up holding 1,073 copies of the same
+		// 1.5 MB bundle, one per URL.
+		$hash     = substr( md5( $output ), 0, 12 );
+		$filename = 'combined-' . $hash . '.css';
+		$filepath = $dir . '/' . $filename;
+		$fileurl  = $url_base . '/' . $filename;
+
+		if ( file_exists( $filepath ) && filesize( $filepath ) > 0 ) {
+			@touch( $filepath ); // another page already built it - just claim it
+		} elseif ( file_put_contents( $filepath, $output, LOCK_EX ) === false ) {
 			return false;
 		}
 
+		$this->sigmap_put( self::SIGMAP_CSS_OPTION, $sig, $filename );
 		$this->maybe_gc( $dir, $filename );
 
 		return $fileurl;
@@ -4273,6 +4497,20 @@ JS;
 		$port   = isset( $parts['port'] ) ? ':' . $parts['port'] : '';
 		$path   = isset( $parts['path'] ) ? $parts['path'] : '/';
 
+		// A file on this site's own host resolves ROOT-RELATIVE (/wp-content/...),
+		// never with a scheme. The stylesheet URL WordPress hands us takes its scheme
+		// from is_ssl() at generation time, and behind a proxy or during the loopback
+		// discovery crawl that is http even on an https site. The result was baked
+		// into the cached combined + critical CSS, so every @font-face pointed at
+		// http://, the browser blocked it as mixed content, and the site's fonts
+		// failed to load on every page (seen live on a WP Engine site).
+		$site_host = (string) wp_parse_url( home_url(), PHP_URL_HOST );
+		if ( '' === $host || ( '' !== $site_host && 0 === strcasecmp( $host, $site_host ) ) ) {
+			$scheme = '';
+			$host   = '';
+			$port   = '';
+		}
+
 		$segments = explode( '/', $path . $rel );
 		$resolved = array();
 		foreach ( $segments as $seg ) {
@@ -4295,10 +4533,87 @@ JS;
 	 * skipping most sweeps merely delays reclaiming already-stale files - never
 	 * the current one - so the cache stays bounded without a per-write scan.
 	 */
+	/**
+	 * Signature -> cache-filename map.
+	 *
+	 * The cache file is named after a hash of its CONTENT, not of the input
+	 * list that produced it, so two pages whose bundles come out byte-identical
+	 * share one file instead of minting a copy each. Content-addressing alone
+	 * would mean rebuilding (reading + minifying every source) on each request
+	 * just to learn the name, so this map remembers the cheap input signature
+	 * that last produced each file and short-circuits straight to it.
+	 *
+	 * Bounded at SIGMAP_MAX entries; oldest-inserted drop out first.
+	 */
+	private function sigmap_get( $option, $sig ) {
+		$map = get_option( $option, array() );
+		return ( is_array( $map ) && isset( $map[ $sig ] ) ) ? (string) $map[ $sig ] : '';
+	}
+
+	private function sigmap_put( $option, $sig, $filename ) {
+		$map = get_option( $option, array() );
+		if ( ! is_array( $map ) ) {
+			$map = array();
+		}
+		if ( isset( $map[ $sig ] ) && $map[ $sig ] === $filename ) {
+			return;
+		}
+		unset( $map[ $sig ] );          // re-insert at the end (newest last)
+		$map[ $sig ] = $filename;
+		$overflow = count( $map ) - (int) self::SIGMAP_MAX;
+		if ( $overflow > 0 ) {
+			$map = array_slice( $map, $overflow, null, true );
+		}
+		update_option( $option, $map, false ); // frontend-only data, never autoload
+		wp_cache_delete( $option, 'options' );
+	}
+
+	/**
+	 * Last-resort ceiling on the cache directory.
+	 *
+	 * The age-based GC bounds how LONG a file lives, not how much the directory
+	 * holds. A site with many distinct bundles can still pile up gigabytes
+	 * inside the TTL and threaten its hosting quota (one did: 2.9 GB across two
+	 * installs). Evict oldest-first until the directory is back under the cap.
+	 * Everything here is regenerable, so evicting too much costs one rebuild.
+	 */
+	private function enforce_cache_cap( $dir, $keep ) {
+		$files = glob( $dir . '/{combined,purged}-*.{css,js}', GLOB_BRACE );
+		if ( ! $files ) {
+			return;
+		}
+		$cap   = (int) self::CACHE_MAX_MB * MB_IN_BYTES;
+		$rows  = array();
+		$total = 0;
+		foreach ( $files as $f ) {
+			$size   = (int) @filesize( $f );
+			$total += $size;
+			$rows[] = array( 'path' => $f, 'size' => $size, 'time' => (int) @filemtime( $f ) );
+		}
+		if ( $total <= $cap ) {
+			return;
+		}
+		usort( $rows, function ( $a, $b ) {
+			return $a['time'] <=> $b['time']; // oldest first
+		} );
+		foreach ( $rows as $row ) {
+			if ( $total <= $cap ) {
+				break;
+			}
+			if ( basename( $row['path'] ) === $keep ) {
+				continue; // never evict the file this request just produced
+			}
+			if ( @unlink( $row['path'] ) ) {
+				$total -= $row['size'];
+			}
+		}
+	}
+
 	private function maybe_gc( $dir, $keep ) {
 		$roll = function_exists( 'wp_rand' ) ? wp_rand( 1, 50 ) : mt_rand( 1, 50 );
 		if ( 1 === $roll ) {
 			$this->cleanup_old_files( $dir, $keep );
+			$this->enforce_cache_cap( $dir, $keep );
 		}
 	}
 
