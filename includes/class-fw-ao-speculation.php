@@ -29,6 +29,10 @@ if ( ! class_exists( 'FW_AO_Speculation' ) ) :
 	 *    does not exclude them either. Fetching those starts a session and can skew
 	 *    analytics; prerendering them also runs their JavaScript.
 	 *
+	 * 3. An "In view" queue (eagerness 'viewport'): the links on screen are fetched
+	 *    without waiting for a hover. See print_in_view_script().
+	 * 4. A page transition between ordinary pages. See print_transition_css().
+	 *
 	 * Browser support is Chromium-only today. Everywhere else the rules are ignored and
 	 * navigation is unchanged, so this is safe to leave on.
 	 */
@@ -43,16 +47,36 @@ if ( ! class_exists( 'FW_AO_Speculation' ) ) :
 		/** Whether to add the built-in commerce/account exclusions. */
 		private static $skip_sensitive = true;
 
+		/** Whether the "In view" queue is on (eagerness 'viewport'). */
+		private static $in_view = false;
+
 		/**
 		 * @param string $mode      'auto' | 'prefetch' | 'prerender' | 'off'
-		 * @param string $eagerness 'auto' | 'conservative' | 'moderate' | 'eager'
+		 * @param string $eagerness 'auto' | 'conservative' | 'moderate' | 'eager' | 'viewport'
 		 * @param string $excludes  One path pattern per line.
 		 * @param bool   $skip_sensitive
+		 * @param bool   $transitions Animate between pages (cross-document view transitions).
 		 */
-		public static function init( $mode, $eagerness, $excludes = '', $skip_sensitive = true ) {
+		public static function init( $mode, $eagerness, $excludes = '', $skip_sensitive = true, $transitions = false ) {
+			// The page transition is plain CSS and needs none of the API below.
+			if ( $transitions ) {
+				add_action( 'wp_head', array( __CLASS__, 'print_transition_css' ), 3 );
+			}
+
 			// Nothing to do on a WordPress without the API.
 			if ( ! function_exists( 'wp_get_speculation_rules_configuration' ) ) {
 				return;
+			}
+
+			// "In view" is ours, not a value the browser knows: links are fetched as
+			// they come into view by print_in_view_script(), and the rule WordPress
+			// prints handles the link being pointed at, at 'moderate'.
+			if ( 'viewport' === $eagerness ) {
+				self::$in_view = ( 'off' !== $mode );
+				$eagerness     = 'moderate';
+				if ( self::$in_view ) {
+					add_action( 'wp_footer', array( __CLASS__, 'print_in_view_script' ), 30 );
+				}
 			}
 
 			self::$config = array(
@@ -184,6 +208,129 @@ if ( ! class_exists( 'FW_AO_Speculation' ) ) :
 			 * @param string[] $paths Path patterns, each starting with a slash.
 			 */
 			return (array) apply_filters( 'fw:ext:asset-optimizer:speculation_sensitive_paths', $paths );
+		}
+
+		/**
+		 * @internal The page transition: the browser cross-fades from the old page to
+		 * the new one instead of showing a blank frame. One CSS rule, no script, and
+		 * only for visitors who have not asked for reduced motion.
+		 */
+		public static function print_transition_css() {
+			if ( is_admin() ) {
+				return;
+			}
+			/**
+			 * Filters the length of the page transition, in milliseconds.
+			 *
+			 * @param int $ms
+			 */
+			$ms = max( 0, min( 2000, (int) apply_filters( 'fw:ext:asset-optimizer:page_transition_ms', 180 ) ) );
+			echo '<style id="fw-ao-page-transition">@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}'
+				. '::view-transition-old(root),::view-transition-new(root){animation-duration:' . $ms . 'ms}}</style>' . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- static CSS + an integer
+		}
+
+		/**
+		 * @internal The "In view" queue.
+		 *
+		 * The browser's own eagerness values no longer cover this: 'eager' waits for a
+		 * hover on a desktop and keeps two pages, and only an 'immediate' LIST rule
+		 * keeps up to fifty - which core does not allow for its document rule. So this
+		 * script watches the links itself and hands their addresses to the browser as
+		 * list rules, in the order a visitor is likely to need them: the navigation
+		 * first, then what is on screen, then what is within one screen below.
+		 *
+		 * HTML only (prefetch), never a render: fifty hidden pages running their
+		 * scripts would cost far more than they save. The link being pointed at is
+		 * still handled by the rule WordPress prints, in the chosen mode.
+		 */
+		public static function print_in_view_script() {
+			if ( ! self::$in_view || is_admin() ) {
+				return;
+			}
+			// Core's verdict for this request: null for a logged-in user, for a site
+			// without pretty permalinks, or when the mode is off.
+			if ( null === wp_get_speculation_rules_configuration() ) {
+				return;
+			}
+
+			$home     = rtrim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+			$excludes = array();
+			foreach ( (array) apply_filters( 'wp_speculation_rules_href_exclude_paths', array(), 'prefetch' ) as $path ) {
+				if ( is_string( $path ) && '' !== $path ) {
+					$excludes[] = $home . '/' . ltrim( $path, '/' );
+				}
+			}
+
+			/**
+			 * Filters how many pages the "In view" queue may fetch on one page view.
+			 * The browser keeps at most 50.
+			 *
+			 * @param int $limit
+			 */
+			$limit = max( 1, min( 50, (int) apply_filters( 'fw:ext:asset-optimizer:in_view_prefetch_limit', 50 ) ) );
+
+			$cfg = wp_json_encode(
+				array(
+					'limit'   => $limit,
+					'exclude' => array_values( array_unique( $excludes ) ),
+					'content' => (string) wp_parse_url( content_url( '/' ), PHP_URL_PATH ),
+				)
+			);
+
+			$js = <<<'JS'
+(function(c){
+var d=document,w=window,n=navigator.connection;
+if(!w.IntersectionObserver||!w.HTMLScriptElement||!HTMLScriptElement.supports||!HTMLScriptElement.supports('speculationrules'))return;
+if(n&&(n.saveData||/2g/.test(n.effectiveType||'')))return;
+var ex=c.exclude.map(function(p){return new RegExp('^'+p.replace(/[.+?^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*')+'$')});
+var here=location.pathname,seen={},queue=[],sent=0,timer=0;
+function ok(a){
+if(a.origin!==location.origin||a.search||a.hasAttribute('download'))return'';
+if(/(^|\s)nofollow(\s|$)/.test(a.rel||'')||a.closest('.no-prefetch'))return'';
+var p=a.pathname;
+if(p===here||seen[p])return'';
+if(/\/wp-admin(\/|$)|\/wp-[^\/]*\.php$|\.[a-z0-9]{2,5}$/i.test(p)&&!/\.html?$/i.test(p))return'';
+if(c.content&&p.indexOf(c.content)===0)return'';
+for(var i=0;i<ex.length;i++)if(ex[i].test(p))return'';
+return p}
+function rank(a){
+if(a.closest('nav,header,[role="navigation"]'))return 0;
+var r=a.getBoundingClientRect();
+return r.top<w.innerHeight&&r.bottom>0?1:2}
+function flush(){
+timer=0;
+queue.sort(function(x,y){return x.r-y.r});
+var urls=[];
+while(queue.length&&sent<c.limit){urls.push(queue.shift().u);sent++}
+if(!urls.length)return;
+var s=d.createElement('script');
+s.type='speculationrules';
+s.textContent=JSON.stringify({prefetch:[{source:'list',urls:urls}]});
+d.head.appendChild(s);
+if(sent>=c.limit)io.disconnect()}
+function plan(){
+if(timer)return;
+timer=1;
+(w.requestIdleCallback||function(f){setTimeout(f,200)})(flush,{timeout:1500})}
+var io=new IntersectionObserver(function(es){
+es.forEach(function(e){
+if(!e.isIntersecting)return;
+var a=e.target;io.unobserve(a);
+var p=ok(a);if(!p)return;
+seen[p]=1;queue.push({u:a.origin+p,r:rank(a)})});
+if(queue.length)plan()},{rootMargin:'0px 0px 100% 0px'});
+function watch(root){
+var l=(root||d).querySelectorAll('a[href]');
+for(var i=0;i<l.length;i++)io.observe(l[i])}
+function start(){
+watch();
+if(w.MutationObserver)new MutationObserver(function(ms){
+if(sent>=c.limit)return;
+ms.forEach(function(m){for(var i=0;i<m.addedNodes.length;i++){var x=m.addedNodes[i];if(x.nodeType===1){if(x.matches&&x.matches('a[href]'))io.observe(x);else if(x.querySelectorAll)watch(x)}}})}).observe(d.body,{childList:true,subtree:true})}
+if(d.readyState==='complete')start();else w.addEventListener('load',start);
+})
+JS;
+			echo '<script id="fw-ao-in-view">' . $js . '(' . $cfg . ');</script>' . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- static script + wp_json_encode
 		}
 
 		/** An absolute URL reduced to a site-root-relative path, or '' if off-site. */

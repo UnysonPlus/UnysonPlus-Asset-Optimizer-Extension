@@ -5,6 +5,91 @@
 /**
  * Changelog ----------------------------------------------------------------
  *
+ * 1.2.4 - Drop the emoji script (CSS tab housekeeping, off by default): removes
+ *         WordPress's emoji detection script and stylesheet from the public
+ *         site, feeds and email. AVIF now also reaches a picture element written
+ *         by hand: each source that names no type, and its img, gets an AVIF
+ *         source in front of it with the same media and sizes, so a separate
+ *         phone picture is served as AVIF too.
+ *
+ * 1.2.3 - Delay scripts (JavaScript tab, off by default). Scripts the page works
+ *         without (visitor counters, chat widgets, embeds) can be held back until
+ *         the visitor's first scroll, tap or key press, or a set number of seconds
+ *         after the page has loaded, whichever comes first. FW_AO_Delay reads the
+ *         finished page, so the "Scripts to delay" list shows every script however
+ *         it got there: enqueued, printed by a plugin, or pasted into Theme
+ *         Settings; an inline snippet that loads a file from another site is listed
+ *         by that site's host. Chosen scripts are rewritten to an inert type and a
+ *         small loader runs them later, one at a time in page order. It waits for
+ *         a prerendered page to be shown first, so Instant navigation does not
+ *         count unseen pages as visits. "Also delay" takes extra match text, and a
+ *         script tag carrying data-no-delay is never delayed.
+ *
+ * 1.2.2 - Reserve space for images without a size. A second pass in FW_AO_Srcset
+ *         (Images tab switch "Reserve space for images without a size", on by
+ *         default) gives every img that has no height, and whose file is on this
+ *         site, an inline aspect-ratio taken from the file's real pixel size, so
+ *         the page no longer jumps when the image arrives. It is an aspect-ratio
+ *         and not a height attribute on purpose: a height can stretch a picture on
+ *         a theme that sets a width without height:auto, an aspect-ratio cannot.
+ *
+ * 1.2.1 - Responsive sizes for hand-written images. WordPress adds a srcset only
+ *         to images it placed itself; an img typed as plain HTML (a Code Block, a
+ *         template) was always downloaded at full size. A new pass on the finished
+ *         page (FW_AO_Srcset, Images tab switch "Responsive sizes for hand-written
+ *         images", on by default) finds each lazy img without a srcset whose src is
+ *         the original of a Media Library image and adds the sizes WordPress already
+ *         made, with sizes="auto" so the browser picks by the laid-out width. It runs
+ *         before the AVIF pass, so the AVIF source offers the same widths. Images
+ *         that are not lazy (the hero) are left alone.
+ *
+ * 1.1.99 - Instant navigation: "In view" and a page transition. A new choice under
+ *          How early to start (speculative_eagerness = viewport) fetches links
+ *          without waiting for a hover: once the page has loaded, a small script
+ *          hands the browser the menu links first, then the links on screen, then
+ *          those within one screen below, and more on scroll, as list rules (up
+ *          to the 50 pages a browser keeps; filter
+ *          fw:ext:asset-optimizer:in_view_prefetch_limit). HTML only; the link
+ *          being pointed at is still handled by the rule WordPress prints, at
+ *          moderate, in the chosen mode. Skipped on data saver and 2g, for
+ *          logged-in users, and for every excluded path. A new switch,
+ *          page_transitions, prints one CSS rule that makes the browser fade
+ *          between pages (off for reduced motion; length filterable with
+ *          fw:ext:asset-optimizer:page_transition_ms).
+ *
+ * 1.1.91 - Render off-screen sections later. New CSS-tab switch (lazy_render) that
+ *          lets the browser skip the layout and painting of page-builder
+ *          sections below the first screen, and the footer, until the visitor
+ *          scrolls near them (content-visibility with a remembered height). The
+ *          first two sections are always drawn; a section opts out with the
+ *          class no-lazy-render. Filters fw_ao_lazy_render_selector and
+ *          fw_ao_lazy_render_size.
+ *
+ * 1.1.89 - Web-font loading. Two new CSS-tab switches: async_font_css loads the
+ *          stylesheets of hosted font services without blocking the first paint
+ *          (hosts in fw_ao_font_css_hosts), and font_display_swap adds
+ *          font-display swap to the combined stylesheet's own font rules.
+ *          Critical CSS now also runs when delivery is Inline but the bundle is
+ *          too large to inline, and leaves embedded fonts out of the inline part.
+ *
+ * 1.1.86 - CDN page cache with an automatic clear. New General-tab switch that
+ *          marks pages which are the same for every logged-out visitor as
+ *          cacheable by the CDN in front of the site (s-maxage; 30 minutes to
+ *          8 hours) and every other front-end response as private, so the
+ *          one-to-three-second wait for WordPress to build a page is paid once
+ *          per page instead of once per view. When content changes (a post,
+ *          page-builder meta, a menu, a term, Theme Settings, an approved
+ *          comment, a theme or plugin change, this extension's own cache
+ *          clear) one clear request is sent to the CDN at the end of that
+ *          request, with a 10-second lock and a queued follow-up for bursts.
+ *          Needs the zone ID and an API token (settings, or the wp-config.php
+ *          constants FW_AO_CDN_ZONE and FW_AO_CDN_TOKEN). The last clear and
+ *          any failure show under the settings form. Filters:
+ *          fw_ao_edge_cache_cacheable, fw_ao_edge_cache_personal_cookies,
+ *          fw_ao_edge_cache_post_type_matters, fw_ao_edge_cache_option_matters,
+ *          fw_ao_edge_cache_purge_request, fw_ao_edge_cache_pre_purge; action
+ *          fw_ao_edge_cache_purge. See includes/class-fw-ao-edge-cache.php.
+ *
  * 1.1.82 - Stop the combined-file cache storing the same bundle thousands of
  *          times. Two installs had grown to 2.9 GB of combined CSS - 1,073
  *          files on one of them, every one holding the SAME 1.5 MB of rules.
@@ -566,7 +651,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.1.82';
+$manifest['version']    = '1.2.4';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;

@@ -8,8 +8,11 @@ require_once __DIR__ . '/includes/class-fw-ao-webp.php';
 require_once __DIR__ . '/includes/class-fw-ao-avif.php';
 require_once __DIR__ . '/includes/class-fw-ao-avif-cli.php';
 require_once __DIR__ . '/includes/class-fw-ao-subsizes.php';
+require_once __DIR__ . '/includes/class-fw-ao-srcset.php';
+require_once __DIR__ . '/includes/class-fw-ao-delay.php';
 require_once __DIR__ . '/includes/class-fw-ao-purger.php';
 require_once __DIR__ . '/includes/class-fw-ao-speculation.php';
+require_once __DIR__ . '/includes/class-fw-ao-edge-cache.php';
 
 class FW_Extension_Asset_Optimizer extends FW_Extension {
 
@@ -38,6 +41,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	const AUTOLOAD_FIX_OPTION      = 'fw_ext_asset_optimizer_autoload_v2';
 	const ACTION_CLEAR_CACHE       = 'fw_asset_optimizer_clear_cache';
 	const ACTION_RESCAN            = 'fw_asset_optimizer_rescan';
+	const ACTION_CLEAR_EDGE        = 'fw_asset_optimizer_clear_edge';
 	const NONCE_ACTION             = 'fw_asset_optimizer_maintenance';
 
 	// Dedicated settings page under the Unyson+ menu.
@@ -91,6 +95,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		add_action( 'upgrader_process_complete', array( $this, 'purge_all' ) );
 		add_action( 'admin_post_' . self::ACTION_CLEAR_CACHE, array( $this, 'handle_clear_cache' ) );
 		add_action( 'admin_post_' . self::ACTION_RESCAN, array( $this, 'handle_rescan' ) );
+		add_action( 'admin_post_' . self::ACTION_CLEAR_EDGE, array( $this, 'handle_clear_edge' ) );
 
 		if ( is_admin() ) {
 			// Dedicated settings page under the Unyson+ menu. Registered before the
@@ -144,6 +149,20 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			}
 		}
 
+		// Whole-page caching at the CDN, with the automatic clear on content changes
+		// (opt-in). Registered in every context: the page marking runs on the front
+		// end, the change hooks fire in the admin, in REST and in cron.
+		if ( ! empty( $this->general_setting( 'edge_cache', false ) ) ) {
+			FW_AO_Edge_Cache::init(
+				(int) $this->general_setting( 'edge_cache_ttl', 14400 ),
+				(string) $this->general_setting( 'edge_cache_zone', '' ),
+				(string) $this->general_setting( 'edge_cache_token', '' ),
+				array( $this, '_edge_cache_request_excluded' )
+			);
+		} elseif ( is_admin() ) {
+			FW_AO_Edge_Cache::deactivate();
+		}
+
 		// Instant navigation (opt-in via the mode setting; 'auto' leaves core alone).
 		// Registered in every context because the filters it adds are only consulted
 		// while a front-end page is being rendered, and core itself decides when that
@@ -152,7 +171,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			(string) $this->general_setting( 'speculative_mode', 'auto' ),
 			(string) $this->general_setting( 'speculative_eagerness', 'auto' ),
 			(string) $this->general_setting( 'speculative_exclude', '' ),
-			(bool) $this->general_setting( 'speculative_skip_sensitive', true )
+			(bool) $this->general_setting( 'speculative_skip_sensitive', true ),
+			(bool) $this->general_setting( 'page_transitions', false )
 		);
 
 		// Encoder quality for the theme's generated image crops. The crop pipeline
@@ -188,6 +208,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		// below: the capture at 99999 must see the list as it will actually be
 		// printed, or the dequeued handles would still be baked into the bundle.
 		add_action( 'wp_enqueue_scripts', array( $this, 'dequeue_admin_assets' ), 99998 );
+		add_action( 'wp', array( $this, 'drop_emoji' ), 1 );
 
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_combined_css' ), 99999 );
 
@@ -209,8 +230,13 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		// finished HTML, so they share a single ob_start rather than nesting two.
 		if ( $this->purge_enabled() || $this->preload_lcp_enabled() || $this->hoist_styles_enabled()
 			|| $this->critical_css_enabled() || $this->inline_small_css_enabled()
-			|| $this->avif_enabled() ) {
+			|| $this->avif_enabled() || $this->async_font_css_enabled() || $this->responsive_images_enabled() || $this->image_dimensions_enabled() || $this->delay_js_enabled() ) {
 			add_action( 'template_redirect', array( $this, 'start_purge_buffer' ), 1 );
+		}
+
+		// Leave sections below the first screen unrendered until the visitor nears them (opt-in).
+		if ( $this->lazy_render_enabled() ) {
+			add_action( 'wp_head', array( $this, 'print_lazy_render_css' ), 99 );
 		}
 
 		// Warm the below-the-fold images once the page is done loading (opt-in).
@@ -456,7 +482,15 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 
 			<?php if ( isset( $_GET['fw-ao-notice'] ) && 'cleared' === $_GET['fw-ao-notice'] ) : ?>
 				<div class="notice notice-success is-dismissible">
-					<p><?php esc_html_e( 'Combined file cache cleared.', 'fw' ); ?></p>
+					<p><?php echo esc_html( ( ! empty( $this->general_setting( 'edge_cache', false ) ) && FW_AO_Edge_Cache::can_purge() ) ? __( 'Combined file cache cleared, and Cloudflare told to clear its copies.', 'fw' ) : __( 'Combined file cache cleared.', 'fw' ) ); ?></p>
+				</div>
+			<?php elseif ( isset( $_GET['fw-ao-notice'] ) && 'edge-cleared' === $_GET['fw-ao-notice'] ) : ?>
+				<div class="notice notice-success is-dismissible">
+					<p><?php esc_html_e( 'Cloudflare cache cleared. The next visit to each page fetches a fresh copy.', 'fw' ); ?></p>
+				</div>
+			<?php elseif ( isset( $_GET['fw-ao-notice'] ) && 'edge-failed' === $_GET['fw-ao-notice'] ) : ?>
+				<div class="notice notice-error is-dismissible">
+					<p><?php esc_html_e( 'Cloudflare did not clear the cache. The reason is in the status line at the bottom of this screen.', 'fw' ); ?></p>
 				</div>
 			<?php elseif ( isset( $_GET['fw-ao-notice'] ) && 'rescanned' === $_GET['fw-ao-notice'] ) : ?>
 				<div class="notice notice-success is-dismissible">
@@ -489,8 +523,41 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			<?php
 			$stats   = $this->get_cache_stats();
 			$kb      = $stats['bytes'] > 0 ? size_format( $stats['bytes'], 1 ) : '0 KB';
+			// With the Cloudflare page cache connected, "Clear cache" also clears Cloudflare,
+			// so the button and its help text say so.
+			$edge_on = ! empty( $this->general_setting( 'edge_cache', false ) ) && FW_AO_Edge_Cache::can_purge();
 			?>
 			<div class="fw-ao-maintenance" style="margin-top:1.5em;padding-top:1em;border-top:1px solid #dcdcde">
+				<?php
+				if ( ! empty( $this->general_setting( 'edge_cache', false ) ) ) :
+					$edge = FW_AO_Edge_Cache::last_status();
+					?>
+					<p style="margin:0 0 .6em">
+						<strong><?php esc_html_e( 'Cloudflare page cache', 'fw' ); ?>:</strong>
+						<?php
+						if ( ! FW_AO_Edge_Cache::can_purge() ) {
+							esc_html_e( 'pages are marked cacheable, but the automatic clear is off until a valid zone ID (32 letters and digits) and an API token are saved on the Caching tab.', 'fw' );
+						} elseif ( ! $edge ) {
+							esc_html_e( 'ready. Nothing has needed clearing yet.', 'fw' );
+						} elseif ( ! empty( $edge['ok'] ) ) {
+							printf(
+								/* translators: 1: time ago, 2: what was cleared, 3: what triggered it */
+								esc_html__( 'last cleared %1$s ago (%2$s), after: %3$s.', 'fw' ),
+								esc_html( human_time_diff( (int) $edge['time'] ) ),
+								'site' === $edge['scope'] ? esc_html__( 'this site', 'fw' ) : esc_html__( 'the whole zone', 'fw' ),
+								esc_html( (string) $edge['why'] )
+							);
+						} else {
+							printf(
+								/* translators: 1: time ago, 2: error text */
+								'<span style="color:#b32d2e">' . esc_html__( 'the last clear, %1$s ago, FAILED: %2$s. Visitors may see old pages until it works; check the zone ID and the token.', 'fw' ) . '</span>',
+								esc_html( human_time_diff( (int) $edge['time'] ) ),
+								esc_html( (string) $edge['message'] )
+							);
+						}
+						?>
+					</p>
+				<?php endif; ?>
 				<p style="margin:0 0 .6em">
 					<strong><?php esc_html_e( 'Cache', 'fw' ); ?>:</strong>
 					<?php
@@ -503,11 +570,22 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 					?>
 				</p>
 				<p style="margin:0">
-					<a class="button" href="<?php echo esc_url( self::get_clear_cache_url() ); ?>"><?php esc_html_e( 'Clear cache', 'fw' ); ?></a>
+					<a class="button" href="<?php echo esc_url( self::get_clear_cache_url() ); ?>"><?php echo esc_html( $edge_on ? __( 'Clear all caches', 'fw' ) : __( 'Clear cache', 'fw' ) ); ?></a>
 					<a class="button" href="<?php echo esc_url( self::get_rescan_url() ); ?>"><?php esc_html_e( 'Re-scan frontend', 'fw' ); ?></a>
+					<?php if ( $edge_on ) : ?>
+						<a class="button" href="<?php echo esc_url( self::get_clear_edge_url() ); ?>" title="<?php esc_attr_e( 'Clear the copies of this site\'s pages that Cloudflare keeps, now. Use it after changing files by FTP or anything else WordPress cannot see.', 'fw' ); ?>"><?php esc_html_e( 'Clear Cloudflare cache', 'fw' ); ?></a>
+					<?php endif; ?>
 				</p>
 				<p class="description" style="margin:.5em 0 0">
-					<?php esc_html_e( 'Clear cache deletes the generated combined files (they rebuild on the next visit). Re-scan forgets the detected asset lists and fetches the homepage to rebuild them — useful after activating or removing a plugin or theme.', 'fw' ); ?>
+					<?php
+					if ( $edge_on ) {
+						esc_html_e( 'Clear all caches deletes the generated combined files (they rebuild on the next visit) and clears Cloudflare too. Clear Cloudflare cache clears only the page copies Cloudflare keeps and leaves the combined files alone — use it after changing files by FTP or importing a database.', 'fw' );
+					} else {
+						esc_html_e( 'Clear cache deletes the generated combined files (they rebuild on the next visit).', 'fw' );
+					}
+					echo ' ';
+					?>
+					<?php esc_html_e( 'Re-scan forgets the detected asset lists and fetches the homepage to rebuild them — useful after activating or removing a plugin or theme.', 'fw' ); ?>
 				</p>
 			</div>
 		</div>
@@ -568,6 +646,20 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 					activate( a.getAttribute( 'data-tab' ) );
 				} );
 			} );
+
+			// The options framework collapses every box but the first of each tab.
+			// Here a box is a heading for a handful of settings, not a drawer, and a
+			// collapsed one hides its settings from anyone scanning the tab - so
+			// open them all once the framework has finished setting them up.
+			function openBoxes() {
+				wrap.querySelectorAll( '.fw-ao-panel .postbox.closed' ).forEach( function ( box ) {
+					box.classList.remove( 'closed' );
+				} );
+			}
+			if ( window.jQuery && window.fwEvents ) {
+				window.fwEvents.on( 'fw:options:init', function () { setTimeout( openBoxes, 0 ); } );
+			}
+			window.addEventListener( 'load', function () { setTimeout( openBoxes, 0 ); } );
 
 			// Gray out the " — /path/to/file.css" portion of each handle label
 			// (it's a plain text node, so wrap it in a span we can style). Hover
@@ -685,7 +777,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 						g.details.classList.toggle( 'fw-ao-group--none', gOn === 0 );
 					} );
 					bar.querySelector( '.fw-ao-total' ).textContent =
-						on + ' / ' + total + ' <?php echo esc_js( __( 'combined', 'fw' ) ); ?>';
+						on + ' / ' + total + ' ' + ( box.querySelector( '[data-ao-group^="delay-"]' ) ? '<?php echo esc_js( __( 'delayed', 'fw' ) ); ?>' : '<?php echo esc_js( __( 'combined', 'fw' ) ); ?>' );
 				}
 
 				rows.forEach( function ( r ) {
@@ -800,6 +892,18 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	public function purge_all() {
 		$this->purge_cache_files();
 		$this->forget_page_css_handles();
+		// Pages kept by the CDN point at the bundles that were just deleted.
+		FW_AO_Edge_Cache::flag( 'optimizer cache cleared' );
+	}
+
+	/**
+	 * Whether this request is one the optimizer leaves alone (an editor view, or
+	 * a path on the Exclude URLs list) - such a page is not kept by the CDN either.
+	 *
+	 * @internal
+	 */
+	public function _edge_cache_request_excluded() {
+		return $this->request_is_editor() || $this->request_is_excluded();
 	}
 
 	/**
@@ -1086,12 +1190,85 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( $this->preload_lcp_enabled() ) {
 			$html = $this->preload_lcp_image( $html );
 		}
+		if ( $this->async_font_css_enabled() ) {
+			$html = $this->async_font_css( $html );
+		}
+		// Give hand-written images the sizes WordPress already made. Before the AVIF pass,
+		// which copies the srcset into its own <source>.
+		if ( $this->responsive_images_enabled() ) {
+			$html = FW_AO_Srcset::filter_buffer( $html );
+		}
+		if ( $this->image_dimensions_enabled() ) {
+			$html = FW_AO_Srcset::filter_dimensions( $html );
+		}
 		// Last: wrap images in <picture> so an existing AVIF copy is offered first.
 		// Runs after the others so it sees the final set of <img> tags.
 		if ( $this->avif_enabled() ) {
 			$html = FW_AO_Avif::filter_buffer( $html );
+			$html = FW_AO_Avif::filter_backgrounds( $html );
+		}
+		// Note which scripts the page carries (for the "Delay scripts" list), then hold
+		// back the ones chosen there. Last, so it sees every script the page ends up with.
+		if ( ! is_admin() && ! $this->request_is_editor() ) {
+			FW_AO_Delay::remember( $html );
+		}
+		if ( $this->delay_js_enabled() ) {
+			$html = FW_AO_Delay::filter( $html, $this->delay_js_chosen(), $this->delay_js_extra(), (int) $this->general_setting( 'delay_js_seconds', 4 ) );
 		}
 		return $html;
+	}
+
+	/** Is "Delay scripts" on, and is this a request it should touch? */
+	private function delay_js_enabled() {
+		if ( empty( $this->general_setting( 'delay_js', false ) ) ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
+	}
+
+	/** @return string[] Ids of the scripts ticked under "Scripts to delay". */
+	private function delay_js_chosen() {
+		$value = $this->general_setting( 'delay_js_scripts', array() );
+		$out   = array();
+		if ( is_array( $value ) ) {
+			foreach ( $value as $id => $on ) {
+				if ( ! empty( $on ) && 'false' !== $on ) {
+					$out[] = (string) $id;
+				}
+			}
+		}
+		return $out;
+	}
+
+	/** @return string[] The "Also delay" lines. */
+	private function delay_js_extra() {
+		$lines = preg_split( '/[\r\n]+/', (string) $this->general_setting( 'delay_js_extra', '' ) );
+		return array_values( array_filter( array_map( 'trim', (array) $lines ), 'strlen' ) );
+	}
+
+	/** Should hand-written images get a srcset on this request? */
+	private function responsive_images_enabled() {
+		if ( empty( $this->general_setting( 'responsive_content_images', true ) ) ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
+	}
+
+	/** Should images without a height get their proportions on this request? */
+	private function image_dimensions_enabled() {
+		if ( empty( $this->general_setting( 'image_dimensions', true ) ) ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
 	}
 
 	/** Is AVIF serving switched on, and is this a request it should touch? */
@@ -1262,6 +1439,39 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		}
 	}
 
+	/**
+	 * A stylesheet's identity for cache keys. A combined file is named after a
+	 * hash of its content, so its name alone says it; anything else needs its
+	 * modified time too.
+	 *
+	 * @param string $path
+	 * @return string
+	 */
+	private function file_key( $path ) {
+		$name = basename( $path );
+		return 0 === strpos( $name, 'combined-' ) ? $name : $name . '@' . filemtime( $path );
+	}
+
+	/**
+	 * A fingerprint of a page's tokens for cache keys: order-independent, so the
+	 * same set of classes and ids always gives the same key.
+	 *
+	 * @param array $tokens From FW_AO_Purger::collect_tokens().
+	 * @return string
+	 */
+	private function tokens_key( array $tokens ) {
+		$parts = array();
+		foreach ( array( 'classes', 'ids', 'fonts', 'attrs' ) as $bucket ) {
+			if ( ! isset( $tokens[ $bucket ] ) ) {
+				continue;
+			}
+			$names = array_map( 'strval', array_keys( $tokens[ $bucket ] ) );
+			sort( $names, SORT_STRING );
+			$parts[] = implode( ',', $names );
+		}
+		return md5( implode( '|', $parts ) );
+	}
+
 	/** Is critical-CSS inlining switched on, and is this a request it should touch? */
 	private function critical_css_enabled() {
 		if ( empty( $this->general_setting( 'critical_css', false ) ) ) {
@@ -1270,11 +1480,13 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
 			return false;
 		}
-		// Inline delivery has already put the whole sheet in the page; there is no
-		// render-blocking request left for this to remove.
-		if ( 'inline' === $this->general_setting( 'css_delivery', 'file' ) ) {
-			return false;
-		}
+		// No check of the delivery setting here. When Inline delivery really did
+		// put the sheet in the page there is no bundle <link> left, and
+		// critical_css_buffer() returns the page untouched. But a bundle over the
+		// inline cap STAYS a linked, render-blocking file even with delivery set
+		// to Inline - exactly the case this exists for - and refusing to run on
+		// the setting alone left such a site with both options on and neither
+		// doing anything.
 		return ! $this->request_is_editor() && ! $this->request_is_excluded();
 	}
 
@@ -1346,9 +1558,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			}
 
 			$key  = substr( md5(
-				basename( $path ) . '|' . $elements . '|' .
-				md5( implode( ',', array_keys( $tokens['classes'] ) ) . '|' . implode( ',', array_keys( $tokens['ids'] ) ) ) . '|' .
-				(string) filemtime( $path )
+				$this->file_key( $path ) . '|' . $elements . '|v2|' .
+				$this->tokens_key( $tokens )
 			), 0, 12 );
 			$dir  = $this->cache_dir();
 			$dest = trailingslashit( $dir ) . 'critical-' . $key . '.css';
@@ -1363,6 +1574,20 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 				}
 				// Empty safelist: see the docblock. First paint only.
 				$critical = FW_AO_Purger::purge( $css, $tokens, array() );
+
+				// A font embedded in the stylesheet as data (url(data:...)) is kept
+				// whole by the purge, as every @font-face is - and one such rule
+				// was 148 KB of a 276 KB critical block on a measured page, more
+				// than everything the first screen actually uses. The first paint
+				// does not need it: the full stylesheet follows and declares the
+				// same font, and until then the text is drawn in the fallback, as
+				// it is for any font still on its way. Ordinary @font-face rules
+				// (an address, a few hundred bytes) stay, so their files can start
+				// downloading at once.
+				$slim = preg_replace( '#@font-face\s*\{[^{}]*url\(\s*[\'"]?data:[^{}]*\}#i', '', $critical );
+				if ( is_string( $slim ) ) {
+					$critical = $slim;
+				}
 
 				$len = strlen( $critical );
 				// Under 1% of the sheet means the scan learned nothing useful;
@@ -1407,6 +1632,177 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		} catch ( Error $e ) {
 			return $html;
 		}
+	}
+
+	/** Is the non-blocking web-font option on, and is this a request it should touch? */
+	private function lazy_render_enabled() {
+		if ( empty( $this->general_setting( 'lazy_render', false ) ) ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
+	}
+
+	/**
+	 * Render sections below the first screen only when the visitor nears them.
+	 *
+	 * A long page is laid out and painted in full before the visitor has seen
+	 * any of it. On a measured home page of fourteen sections that first layout
+	 * took about half of all the time the browser spent on layout while loading,
+	 * for content nobody could see yet. `content-visibility: auto` tells the
+	 * browser it may skip a section's layout and paint until it comes near the
+	 * screen; `contain-intrinsic-size: auto <n>` keeps a place for it (an
+	 * estimate first, then the real height once it has been drawn, so the page
+	 * does not jump when scrolling back up).
+	 *
+	 * The first two sections are always rendered: they are the first screen, and
+	 * the largest picture (LCP) is in one of them. A section drawn this way also
+	 * clips anything that pokes out of its box, and is its own layout context, so
+	 * one that overlaps a neighbour, pins while scrolling or holds a sticky part
+	 * should opt out with the class `no-lazy-render`.
+	 *
+	 * @internal
+	 */
+	public function print_lazy_render_css() {
+		if ( is_customize_preview() || is_preview() ) {
+			return;
+		}
+		/**
+		 * The elements left unrendered until the visitor nears them.
+		 *
+		 * @param string $selector CSS selector list. Default: page-builder sections from the third on.
+		 */
+		$selector = (string) apply_filters(
+			'fw_ao_lazy_render_selector',
+			// Sections only, not the footer: accessibility checkers cannot read the background of an
+			// element whose rendering is skipped, assume white, and report the footer's light text on
+			// its dark band as a contrast failure. The footer is small, so little is lost.
+			'.fw-page-builder-content > section:nth-of-type(n+3):not(.no-lazy-render)'
+		);
+		/**
+		 * The height held for a section that has not been drawn yet, in px.
+		 *
+		 * @param int $px Default 800.
+		 */
+		$size = max( 1, (int) apply_filters( 'fw_ao_lazy_render_size', 800 ) );
+		$selector = trim( preg_replace( '#[{}<]#', '', $selector ) );
+		if ( '' === $selector ) {
+			return;
+		}
+		echo '<style id="fw-ao-lazy-render">' . $selector . '{content-visibility:auto;contain-intrinsic-size:auto ' . $size . 'px}@media print{' . $selector . '{content-visibility:visible}}</style>' . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+	}
+
+	private function async_font_css_enabled() {
+		if ( empty( $this->general_setting( 'async_font_css', false ) ) ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
+	}
+
+	/**
+	 * Load hosted web-font stylesheets without blocking the first paint.
+	 *
+	 * A <link rel="stylesheet"> to a font service in the head is a render-blocking
+	 * request to ANOTHER host: a DNS lookup, a connection and a round trip before
+	 * the browser may draw anything, for a file whose only content is @font-face
+	 * rules. Text does not need it to be drawn - with display=swap it is drawn in
+	 * the fallback font and re-drawn when the real one arrives - so the request can
+	 * simply stop being blocking: media="print" keeps the browser from waiting on
+	 * it, and onload switches it to "all" once it is there. A <noscript> copy keeps
+	 * the fonts for readers without JavaScript.
+	 *
+	 * Only stylesheets served by a font host are touched (the list is filterable);
+	 * a link that is already non-blocking, or that sits inside <noscript>, is left
+	 * alone. display=swap is added to the URL where the service takes that
+	 * parameter and the link did not ask for a display mode itself.
+	 *
+	 * @param string $html
+	 * @return string
+	 */
+	private function async_font_css( $html ) {
+		/** @param string[] $hosts Host names whose stylesheets only declare fonts. */
+		$hosts = (array) apply_filters( 'fw_ao_font_css_hosts', array( 'fonts.googleapis.com', 'fonts.bunny.net', 'use.typekit.net', 'fonts.cdnfonts.com' ) );
+		if ( empty( $hosts ) ) {
+			return $html;
+		}
+		$alt = implode( '|', array_map( function ( $h ) { return preg_quote( $h, '#' ); }, $hosts ) );
+		if ( ! preg_match( '#(?:' . $alt . ')#i', $html ) ) {
+			return $html;
+		}
+
+		// Leave <noscript> blocks out of the search, then put them back.
+		$held = array();
+		$work = preg_replace_callback( '#<noscript\b[^>]*>.*?</noscript>#is', function ( $m ) use ( &$held ) {
+			$held[] = $m[0];
+			return '<!--fw-ao-ns-' . ( count( $held ) - 1 ) . '-->';
+		}, $html );
+		if ( null === $work ) {
+			return $html;
+		}
+
+		$work = preg_replace_callback(
+			'#<link\b[^>]*\bhref=([\'"])((?:https?:)?//(?:' . $alt . ')/[^\'"]*)\1[^>]*>#i',
+			function ( $m ) {
+				$tag = $m[0];
+				if ( ! preg_match( '#\brel=([\'"])stylesheet\1#i', $tag ) ) {
+					return $tag; // a preconnect / preload to the same host
+				}
+				if ( preg_match( '#\bonload=#i', $tag ) || preg_match( '#\bmedia=([\'"])print\1#i', $tag ) ) {
+					return $tag; // already non-blocking (or a print sheet)
+				}
+				$url = $m[2];
+				$new = $url;
+				if ( false !== stripos( $url, 'fonts.googleapis.com' ) || false !== stripos( $url, 'fonts.bunny.net' ) ) {
+					if ( ! preg_match( '#[?&](?:amp;|\#0?38;)?display=#i', $url ) ) {
+						$new = $url . ( false === strpos( $url, '?' ) ? '?' : '&#038;' ) . 'display=swap';
+					}
+				}
+				$clean = preg_replace( '#\s+media=([\'"])[^\'"]*\1#i', '', $tag );
+				if ( $new !== $url ) {
+					$clean = str_replace( $url, $new, $clean );
+				}
+				$noscript = '<noscript>' . $clean . '</noscript>';
+				$async    = preg_replace( '#\s*/?>$#', ' media="print" onload="this.media=\'all\'">', $clean );
+				return $async . $noscript;
+			},
+			$work
+		);
+		if ( null === $work ) {
+			return $html;
+		}
+
+		foreach ( $held as $i => $block ) {
+			$work = str_replace( '<!--fw-ao-ns-' . $i . '-->', $block, $work );
+		}
+		return $work;
+	}
+
+	/**
+	 * Give every @font-face rule that does not choose a font-display the value
+	 * "swap", so text (and icons) set in a font that is still downloading are drawn
+	 * at once in the fallback and re-drawn when it arrives, instead of staying
+	 * invisible for up to three seconds. A rule that already names a display mode
+	 * keeps it: an author who wrote "block" or "optional" meant it.
+	 *
+	 * @param string $css
+	 * @return string
+	 */
+	public static function add_font_display( $css ) {
+		if ( false === stripos( $css, '@font-face' ) ) {
+			return $css;
+		}
+		$out = preg_replace_callback( '#@font-face\s*\{([^{}]*)\}#i', function ( $m ) {
+			if ( false !== stripos( $m[1], 'font-display' ) ) {
+				return $m[0];
+			}
+			return '@font-face{font-display:swap;' . ltrim( $m[1] ) . '}';
+		}, $css );
+		return null === $out ? $css : $out;
 	}
 
 	/** Is the late-<style> hoist switched on, and is this a request it should touch? */
@@ -1509,6 +1905,17 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 				return $html; // not a full document (a REST/partial response)
 			}
 
+			// A page whose markup is built in the browser cannot be judged from the
+			// HTML: the shop's cart, checkout and account screens draw themselves
+			// from scripts, so their classes are not in the page yet and their rules
+			// would be removed. Serve those the full bundle.
+			if ( ( function_exists( 'is_cart' ) && is_cart() )
+				|| ( function_exists( 'is_checkout' ) && is_checkout() )
+				|| ( function_exists( 'is_account_page' ) && is_account_page() )
+				|| apply_filters( 'fw_ao_skip_purge', false ) ) {
+				return $html;
+			}
+
 			// Find the combined stylesheet this page actually printed.
 			if ( ! preg_match( '#<link[^>]+href=([\'"])([^\'"]*?/' . preg_quote( self::CACHE_SUBDIR, '#' ) . '/combined-[a-f0-9]+\.css)\1#i', $html, $m ) ) {
 				// No <link> because the bundle was ALREADY inlined at enqueue time
@@ -1532,12 +1939,16 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 
 			// Cache key: the bundle + what the page contains + the safelist. Any
 			// of the three changing must produce a different file.
+			//
+			// NOT the bundle's mtime: the file is named after a hash of its content,
+			// and its mtime is refreshed on every page view (so the GC can see it is
+			// in use). Keying on that made every view a cache miss: the whole bundle
+			// was purged again, for seconds, on every request.
 			$safelist = $this->get_purge_safelist();
 			$key      = substr( md5(
-				basename( $path ) . '|' .
-				md5( implode( ',', array_keys( $tokens['classes'] ) ) . '|' . implode( ',', array_keys( $tokens['ids'] ) ) ) . '|' .
-				md5( implode( '|', $safelist ) ) . '|' .
-				(string) filemtime( $path )
+				$this->file_key( $path ) . '|' .
+				$this->tokens_key( $tokens ) . '|' .
+				md5( implode( '|', $safelist ) )
 			), 0, 12 );
 
 			$dir       = $this->cache_dir();
@@ -1566,6 +1977,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 					return $html;
 				}
 				$purged_css = $purged;
+			} elseif ( filemtime( $dest ) < time() - DAY_IN_SECONDS ) {
+				@touch( $dest ); // in use: keep the age-based GC from evicting it
 			}
 
 			// On a cache hit the purged text was never loaded. Inline delivery
@@ -1800,7 +2213,22 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			}
 			require_once $misc;
 		}
-		$file = trailingslashit( WP_CONTENT_DIR ) . '.htaccess';
+		// wp-content first (its result is the one reported), then wp-includes: core's
+		// own scripts (jQuery, the emoji loader) carry a ?ver= too, and without a rule
+		// they get whatever the host or the CDN defaults to - four hours, measured.
+		$ok = $this->sync_static_cache_file( trailingslashit( WP_CONTENT_DIR ) . '.htaccess', $enabled );
+		$this->sync_static_cache_file( trailingslashit( ABSPATH . WPINC ) . '.htaccess', $enabled );
+		return $ok;
+	}
+
+	/**
+	 * Write our block into one .htaccess, or take it out.
+	 *
+	 * @param string $file
+	 * @param bool   $enabled
+	 * @return bool
+	 */
+	private function sync_static_cache_file( $file, $enabled ) {
 		if ( ! $enabled ) {
 			// Nothing of ours to remove, and no reason to create the file.
 			if ( ! file_exists( $file ) ) {
@@ -1882,8 +2310,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		$ttl = max( MINUTE_IN_SECONDS, $ttl );
 
 		return array(
-			'# Long browser-cache lifetime for static files under wp-content.',
-			'# Plugin and theme assets carry a ?ver= that changes when they are updated,',
+			'# Long browser-cache lifetime for static files in this folder.',
+			'# Plugin, theme and WordPress assets carry a ?ver= that changes when they are updated,',
 			"# and WordPress never overwrites an existing upload's filename, so a visitor",
 			'# cannot be served a stale file by a normal update. Note this is NOT marked',
 			'# immutable: replacing a file in place still takes effect on a hard refresh.',
@@ -2009,11 +2437,16 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 					$html     = substr( $html, 0, $head_end ) . $moved . substr( $html, $head_end );
 				}
 			}
-			if ( false !== stripos( $html, 'rel="preload" as="image"' ) ) {
-				return $html; // something already preloads an image; don't compete
-			}
 			$body = stripos( $html, '<body' );
 			if ( false === $body ) {
+				return $html;
+			}
+			// Something in the <head> already preloads an image: don't compete.
+			// Only the head counts. An element further down may print a preload
+			// for its own picture (a scene's opening frame), and that says nothing
+			// about the hero: counting it left a first section's background photo,
+			// the largest thing on a phone's first screen, without its preload.
+			if ( false !== stripos( substr( $html, 0, $body ), 'rel="preload" as="image"' ) ) {
 				return $html;
 			}
 
@@ -2027,6 +2460,22 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			$hdr   = stripos( $html, '</header>', $body );
 			if ( false !== $hdr ) {
 				$start = $hdr;
+			}
+
+			// A first section with a background photo: that photo is the hero, not
+			// the first <img> further down. (On a page whose hero was an animation
+			// over a photo, the guess below preloaded a screenshot from the third
+			// section at high priority, and the photo itself waited for the CSS.)
+			if ( preg_match( '#<section\b[^>]*>#i', $html, $sec, 0, $start )
+				&& preg_match( '#\sstyle\s*=\s*"([^"]*)"#i', $sec[0], $st )
+				&& preg_match( '#background-image\s*:[^;]*?url\(\s*[\'"]?([^\'")\s]+\.(?:jpe?g|png|webp|avif))[\'"]?\s*\)#i', html_entity_decode( $st[1], ENT_QUOTES ), $bg ) ) {
+				$src  = $bg[1];
+				$avif = $this->avif_enabled() ? FW_AO_Avif::existing_url( $src ) : false;
+				$link = $avif
+					? '<link rel="preload" as="image" href="' . esc_url( $avif ) . '" type="image/avif" fetchpriority="high">'
+					: '<link rel="preload" as="image" href="' . esc_url( $src ) . '" fetchpriority="high">';
+				$head_end = stripos( $html, '</head>' );
+				return false === $head_end ? $html : substr( $html, 0, $head_end ) . $link . "\n" . substr( $html, $head_end );
 			}
 
 			if ( ! preg_match_all( '#<img\b[^>]*>#i', substr( $html, $start ), $imgs ) ) {
@@ -2145,6 +2594,14 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		);
 	}
 
+	/** URL (with nonce) for the Clear Cloudflare cache button. */
+	public static function get_clear_edge_url() {
+		return wp_nonce_url(
+			admin_url( 'admin-post.php?action=' . self::ACTION_CLEAR_EDGE ),
+			self::NONCE_ACTION
+		);
+	}
+
 	/** URL (with nonce) for the Rescan action button. */
 	public static function get_rescan_url() {
 		return wp_nonce_url(
@@ -2164,8 +2621,31 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		check_admin_referer( self::NONCE_ACTION );
 
 		$this->purge_cache_files();
+		FW_AO_Edge_Cache::flag( 'optimizer cache cleared' );
 
 		wp_safe_redirect( add_query_arg( 'fw-ao-notice', 'cleared', self::get_page_url() ) );
+		exit;
+	}
+
+	/**
+	 * @internal
+	 * admin-post handler: clear the CDN's copies of this site's pages, now.
+	 *
+	 * The automatic clear follows what WordPress can see change. Files uploaded
+	 * by FTP, a database import or a change made on the CDN's side are invisible
+	 * to it, and this is the way to clear after those. It runs at once (not at
+	 * the end of the request, and not held back by the ten-second lock) so the
+	 * person gets the real answer on the next screen.
+	 */
+	public function handle_clear_edge() {
+		if ( ! current_user_can( self::CAPABILITY ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'fw' ) );
+		}
+		check_admin_referer( self::NONCE_ACTION );
+
+		$result = FW_AO_Edge_Cache::can_purge() ? FW_AO_Edge_Cache::purge( 'cleared by hand' ) : array( 'ok' => false );
+
+		wp_safe_redirect( add_query_arg( 'fw-ao-notice', ! empty( $result['ok'] ) ? 'edge-cleared' : 'edge-failed', self::get_page_url() ) );
 		exit;
 	}
 
@@ -2197,6 +2677,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		// and forget what each page remembered about its own handles.
 		$this->purge_cache_files();
 		$this->forget_page_css_handles();
+		FW_AO_Edge_Cache::flag( 'optimizer re-scan' );
 
 		$this->discover_handles();
 
@@ -2449,6 +2930,45 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		}
 
 		return $this->url_to_path( $src ) === false;
+	}
+
+	/**
+	 * Stop WordPress adding its emoji detection script and stylesheet (opt-in).
+	 * Current browsers draw emoji themselves; the script only swaps them for
+	 * images on browsers that cannot.
+	 *
+	 * @internal
+	 */
+	public function drop_emoji() {
+		if ( is_admin() || empty( $this->general_setting( 'drop_emoji', false ) ) ) {
+			return;
+		}
+		remove_action( 'wp_head', 'print_emoji_detection_script', 7 );
+		remove_action( 'wp_print_styles', 'print_emoji_styles' );
+		remove_action( 'wp_enqueue_scripts', 'wp_enqueue_emoji_styles' );
+		remove_filter( 'the_content_feed', 'wp_staticize_emoji' );
+		remove_filter( 'comment_text_rss', 'wp_staticize_emoji' );
+		remove_filter( 'wp_mail', 'wp_staticize_emoji_for_email' );
+		add_filter( 'emoji_svg_url', '__return_false' );
+		add_filter(
+			'wp_resource_hints',
+			function ( $urls, $relation ) {
+				if ( 'dns-prefetch' !== $relation ) {
+					return $urls;
+				}
+				return array_values(
+					array_filter(
+						(array) $urls,
+						function ( $u ) {
+							$u = is_array( $u ) && isset( $u['href'] ) ? $u['href'] : $u;
+							return ! is_string( $u ) || false === strpos( $u, 's.w.org/images/core/emoji' );
+						}
+					)
+				);
+			},
+			10,
+			2
+		);
 	}
 
 	/**
@@ -3001,6 +3521,23 @@ JS;
 			return;
 		}
 
+		// A handle's address on THIS request wins over the remembered one. The
+		// site-wide map keeps one address per handle, but a handle such as the
+		// per-page stylesheet points at a different file on every page, so the map
+		// holds whichever page was rendered last: the bundle was then built with
+		// another page's file, this page's own tag was suppressed as "absorbed",
+		// and the page lost its own rules until its next view.
+		$live_styles = wp_styles();
+		foreach ( $known as $handle => $src ) {
+			if ( empty( $live_styles->registered[ $handle ]->src ) ) {
+				continue;
+			}
+			$live_src = (string) preg_replace( '#\?.*$#', '', (string) $live_styles->registered[ $handle ]->src );
+			if ( '' !== $live_src && $live_src !== $src ) {
+				$known[ $handle ] = $live_src;
+			}
+		}
+
 		$excluded = $this->get_excluded_css_handles( $known );
 
 		// Combine in the live, dependency-resolved frontend order so the bundle's
@@ -3408,7 +3945,10 @@ JS;
 			if ( $media && 'all' !== $media ) {
 				continue;
 			}
-			$keep[] = $handle;
+			// handle => src, not the handle alone: a handle such as the per-page
+			// stylesheet points at a DIFFERENT file on every page, so the address has
+			// to be this page's own and not whatever the site-wide map saw last.
+			$keep[ $handle ] = (string) preg_replace( '#\?.*$#', '', (string) $reg->src );
 			if ( count( $keep ) >= self::PAGE_HANDLES_MAX ) {
 				break;
 			}
@@ -3424,6 +3964,9 @@ JS;
 			return;
 		}
 		set_transient( $key, $keep, WEEK_IN_SECONDS );
+		// This view was built before the page's stylesheet list was known, so the
+		// next one will be better. Do not let the CDN keep the learning copy.
+		FW_AO_Edge_Cache::skip();
 	}
 
 	/**
@@ -3449,14 +3992,24 @@ JS;
 
 		$global = $this->get_known_css_handles();
 		$out    = array();
-		foreach ( $remembered as $handle ) {
-			if ( isset( $live[ $handle ] ) || ! isset( $global[ $handle ] ) ) {
+		foreach ( $remembered as $k => $v ) {
+			// Since 1.1.98 the list is handle => src (this page's own address). A list
+			// saved by an older version holds handles only and is skipped: its sources
+			// could only come from the site-wide map, which holds the address the LAST
+			// rendered page gave a handle, so a page was built with another page's
+			// per-page stylesheet and lost its own rules until its next view.
+			if ( is_int( $k ) ) {
+				continue;
+			}
+			$handle = (string) $k;
+			$src    = (string) $v;
+			if ( '' === $src || isset( $live[ $handle ] ) || ! isset( $global[ $handle ] ) ) {
 				continue;
 			}
 			if ( $handle === self::COMBINED_CSS_HANDLE ) {
 				continue;
 			}
-			$out[ $handle ] = $global[ $handle ];
+			$out[ $handle ] = $src;
 		}
 		return $out;
 	}
@@ -4412,8 +4965,12 @@ JS;
 
 			$css = $this->rewrite_urls( $css, $item['src'] );
 
+			// An @import address may itself contain semicolons (a web-font address
+			// lists its weights as `wght@300;400;500`), so a quoted string or a
+			// url(...) is matched whole. Stopping at the first `;` cut the address
+			// in half and left an open string that voided the whole combined file.
 			$css = preg_replace_callback(
-				'#@import\s+[^;]+;#i',
+				'#@import\s+(?:"(?:[^"\\\\]|\\\\.)*"|\'(?:[^\'\\\\]|\\\\.)*\'|url\(\s*(?:"[^"]*"|\'[^\']*\'|[^)]*)\)|[^;"\'])+;#i',
 				function ( $m ) use ( &$imports ) {
 					$imports[] = $m[0];
 					return '';
@@ -4438,6 +4995,10 @@ JS;
 		// concatenated differently - produced a new name for byte-equivalent
 		// CSS, and a real site ended up holding 1,073 copies of the same
 		// 1.5 MB bundle, one per URL.
+		if ( ! empty( $this->general_setting( 'font_display_swap', false ) ) ) {
+			$output = self::add_font_display( $output );
+		}
+
 		$hash     = substr( md5( $output ), 0, 12 );
 		$filename = 'combined-' . $hash . '.css';
 		$filepath = $dir . '/' . $filename;

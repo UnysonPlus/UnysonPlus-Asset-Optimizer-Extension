@@ -563,8 +563,8 @@ class FW_AO_Avif {
 	 * Wrap every eligible <img> on the finished page in a <picture> that offers AVIF
 	 * first. Called from the extension's existing output buffer.
 	 *
-	 * An <img> already inside a <picture> is left alone - whoever wrote that markup
-	 * has already chosen the sources.
+	 * A <picture> that is already in the markup keeps its sources; each one without
+	 * a type gets an AVIF source in front of it (see picture_sources()).
 	 *
 	 * @param string $html
 	 * @return string
@@ -580,11 +580,129 @@ class FW_AO_Avif {
 		);
 	}
 
+	/**
+	 * Offer the AVIF copy for background images written in a style attribute (a
+	 * section's background photo). An <img> can be wrapped in a <picture>; a CSS
+	 * background cannot, so it gets a second declaration with image-set(): browsers
+	 * that understand it choose by type, the rest keep the first declaration.
+	 * A hero photo is usually the largest picture on a page, and it was the one
+	 * image that never got its AVIF copy.
+	 *
+	 * @param string $html
+	 * @return string
+	 */
+	public static function filter_backgrounds( $html ) {
+		if ( ! is_string( $html ) || false === stripos( $html, 'background-image' ) ) {
+			return $html;
+		}
+		return preg_replace_callback(
+			'#(\sstyle\s*=\s*")([^"]*background-image\s*:[^"]*)(")#i',
+			function ( $m ) {
+				if ( false !== stripos( $m[2], 'image-set(' ) ) {
+					return $m[0];
+				}
+				$out = '';
+				foreach ( explode( ';', $m[2] ) as $decl ) {
+					$out .= ( '' === $out ? '' : ';' ) . $decl;
+					if ( ! preg_match( '#^\s*background-image\s*:(.*)$#is', $decl, $d ) ) {
+						continue;
+					}
+					$swapped = 0;
+					$value   = preg_replace_callback(
+						'#url\(\s*([\'"]?)([^\'")\s]+)\1\s*\)#i',
+						function ( $u ) use ( &$swapped ) {
+							$src  = html_entity_decode( $u[2], ENT_QUOTES );
+							$avif = self::existing_url( $src );
+							if ( ! $avif ) {
+								return $u[0];
+							}
+							$swapped++;
+							$type = preg_match( '#\.png$#i', strtok( $src, '?#' ) ) ? 'image/png' : 'image/jpeg';
+							return "image-set(url('" . esc_attr( $avif ) . "') type('image/avif'), url('" . esc_attr( $src ) . "') type('" . $type . "'))";
+						},
+						$d[1]
+					);
+					if ( $swapped ) {
+						$out .= ';background-image:' . $value;
+					}
+				}
+				return $m[1] . $out . $m[3];
+			},
+			$html
+		);
+	}
+
+	/**
+	 * Turn a srcset value into its AVIF twin, or false when any candidate lacks one.
+	 *
+	 * @param string $srcset
+	 * @return string|false
+	 */
+	private static function avif_srcset( $srcset ) {
+		$parts = array();
+		foreach ( explode( ',', $srcset ) as $candidate ) {
+			$candidate = trim( $candidate );
+			if ( '' === $candidate ) {
+				continue;
+			}
+			$bits = preg_split( '/\s+/', $candidate, 2 );
+			$avif = self::existing_url( html_entity_decode( $bits[0], ENT_QUOTES ) );
+			if ( false === $avif ) {
+				return false;
+			}
+			$parts[] = trim( $avif . ' ' . ( isset( $bits[1] ) ? $bits[1] : '' ) );
+		}
+		return $parts ? implode( ', ', $parts ) : false;
+	}
+
+	/**
+	 * A <picture> written by hand (a different picture for phones, say) keeps its
+	 * sources and their order. Each source that names no type, and the <img> itself,
+	 * gets an AVIF source placed just before it with the same media and sizes, so
+	 * the author's choice of picture stands and only the file format changes.
+	 *
+	 * @param string $picture The whole <picture> block.
+	 * @return string
+	 */
+	private static function picture_sources( $picture ) {
+		if ( false !== stripos( $picture, 'image/avif' ) ) {
+			return $picture;
+		}
+		return preg_replace_callback(
+			'#<source\b[^>]*>|<img\b[^>]*>#i',
+			function ( $t ) {
+				$tag    = $t[0];
+				$is_img = 0 === stripos( $tag, '<img' );
+				if ( ! $is_img && preg_match( '/\stype\s*=/i', $tag ) ) {
+					return $tag;
+				}
+				$srcset = '';
+				if ( preg_match( '/\ssrcset\s*=\s*(["\'])(.*?)\1/is', $tag, $s ) ) {
+					$srcset = $s[2];
+				} elseif ( $is_img && preg_match( '/\ssrc\s*=\s*(["\'])(.*?)\1/is', $tag, $c ) ) {
+					$srcset = $c[2];
+				}
+				$avif = '' === $srcset ? false : self::avif_srcset( $srcset );
+				if ( false === $avif ) {
+					return $tag;
+				}
+				$extra = '';
+				foreach ( $is_img ? array( 'sizes' ) : array( 'media', 'sizes' ) as $attr ) {
+					if ( preg_match( '/\s' . $attr . '\s*=\s*(["\'])(.*?)\1/is', $tag, $a ) ) {
+						$extra .= ' ' . $attr . '="' . esc_attr( html_entity_decode( $a[2], ENT_QUOTES ) ) . '"';
+					}
+				}
+				return '<source type="image/avif" srcset="' . esc_attr( $avif ) . '"' . $extra . '>' . $tag;
+			},
+			$picture
+		);
+	}
+
 	/** @internal */
 	public static function wrap_img( $m ) {
 		$tag = $m[0];
 		if ( 0 !== stripos( $tag, '<img' ) ) {
-			return $tag; // a whole <picture> block: leave it as the author wrote it
+			return self::picture_sources( $tag );
 		}
 
 		// Prefer srcset, so the AVIF source offers the same set of widths.

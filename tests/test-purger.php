@@ -8,6 +8,9 @@
  * edge case that would silently corrupt a stylesheet if it regressed.
  */
 define( 'FW', true );
+if ( ! function_exists( 'apply_filters' ) ) {
+	function apply_filters( $tag, $value ) { return $value; } // no WordPress here
+}
 require __DIR__ . '/../includes/class-fw-ao-purger.php';
 
 $html = '<html><body class="page theme-x">'
@@ -58,8 +61,23 @@ check( 'descendant with both classes present is kept',
 	purge( '.card .btn{color:red}' ), '.card .btn{color:red}' );
 
 // --- the safety rules the audit produced -----------------------------------
-check( 'keeps attribute selectors (JS toggles them)',
-	purge( '.nope[aria-expanded="true"]{color:red}' ), '.nope[aria-expanded="true"]{color:red}' );
+check( 'keeps an attribute test on a class that is on the page (JS toggles the attribute)',
+	purge( '.card[aria-expanded="true"]{color:red}' ), '.card[aria-expanded="true"]{color:red}' );
+check( 'an attribute test does not save a class that is not on the page',
+	purge( '.nope[aria-expanded="true"]{color:red}' ), '' );
+check( 'a selector that is only an attribute test is kept',
+	purge( '[hidden]{display:none}' ), '[hidden]{display:none}' );
+check( 'a class-prefix test no class on the page fits is dropped',
+	purge( '[class^="icon-"]{font-family:x}' ), '' );
+check( 'a class-prefix test a class on the page fits is kept',
+	purge( '[class^="card-"]{color:red}' ), '[class^="card-"]{color:red}' );
+check( 'the icon-font data-icon hook is dropped when the page has no data-icon',
+	purge( '[data-icon]:before{font-family:x}' ), '' );
+check( 'an embedded font nothing uses is dropped',
+	purge( '@font-face{font-family:"Icons";src:url(data:font/ttf;base64,AAAA)}.card{color:red}' ), '.card{color:red}' );
+check( 'an embedded font a kept rule uses stays',
+	purge( '@font-face{font-family:"Icons";src:url(data:font/ttf;base64,AAAA)}.card{font-family:Icons}' ),
+	'@font-face{font-family:"Icons";src:url(data:font/ttf;base64,AAAA)}.card{font-family:Icons}' );
 check( 'safelist keeps a state class that is not in the DOM',
 	purge( '.is-active{color:red}' ), '.is-active{color:red}' );
 check( 'safelist keeps hover rules',
@@ -169,7 +187,11 @@ check( 'the state safelist does NOT cover WordPress static content classes',
 check( 'nor .is-layout-* (static, not JS state)',
 	purge_real( ':root :where(.is-layout-flow) > *{margin:0}' ), '' );
 check( 'but a genuine JS state class is still protected',
-	purge_real( '.is-open .panel{display:block}' ), '.is-open .panel{display:block}' );
+	purge_real( '.is-open .card{display:block}' ), '.is-open .card{display:block}' );
+check( 'a built-in state word does not save a rule whose other class is not on the page',
+	purge_real( '.is-open .nope{display:block}' ), '' );
+check( 'nor does a pseudo-class',
+	purge_real( '.nope:hover{color:red}' ), '' );
 check( 'and a WP content class that IS on the page is kept by plain matching',
 	FW_AO_Purger::purge( '.card.has-vivid-red-background{background:red}',
 		FW_AO_Purger::collect_tokens( '<div class="card has-vivid-red-background"></div>' ),

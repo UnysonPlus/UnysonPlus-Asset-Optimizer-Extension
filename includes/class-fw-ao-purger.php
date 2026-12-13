@@ -147,11 +147,43 @@ class FW_AO_Purger {
 		// a whole category of false drops.
 		if ( preg_match_all( '#["\']([A-Za-z_][\w-]{2,})["\']#', $html, $m ) ) {
 			foreach ( $m[1] as $c ) {
+				// Not a generated id: a WordPress nonce (ten hex characters, new twice
+				// a day), or the random id a builder item gets on every render when
+				// none was saved with it (13 or 32 hex characters, in data-fw-item-id).
+				// Neither is ever a class, and each gave the page a new purge-cache
+				// key - so the whole bundle was purged again, for seconds, on every
+				// request that was not served from a page cache.
+				if ( strlen( $c ) >= 10 && preg_match( '#^(?=.*\d)[0-9a-f]{10,64}$#', $c ) ) {
+					continue;
+				}
 				$classes[ $c ] = true;
 			}
 		}
 
-		return array( 'tags' => $tags, 'classes' => $classes, 'ids' => $ids );
+		// Font families named in the page's own markup (a style attribute, a
+		// <style> block), lower-cased. prune_font_faces() keeps an @font-face
+		// that one of these names, even when no rule left in the sheet does.
+		$fonts = array();
+		if ( preg_match_all( '#font(?:-family)?\s*:\s*([^;}"<>]{1,200})#i', $html, $m ) ) {
+			foreach ( $m[1] as $list ) {
+				// The whole value, not split names: `font: 400 14px/1 "X"` names its
+				// family at the end, and prune_font_faces() only looks for a name in it.
+				$list = strtolower( trim( html_entity_decode( $list, ENT_QUOTES ) ) );
+				if ( '' !== $list ) {
+					$fonts[ $list ] = true;
+				}
+			}
+		}
+
+		// `data-icon` is how exported icon fonts attach themselves to any element
+		// (`[data-icon]:before{font-family:..}`). It is written in the markup, not
+		// set by scripts, so its absence from the whole page can be trusted.
+		$attrs = array();
+		if ( false !== stripos( $html, 'data-icon' ) ) {
+			$attrs['data-icon'] = true;
+		}
+
+		return array( 'tags' => $tags, 'classes' => $classes, 'ids' => $ids, 'fonts' => $fonts, 'attrs' => $attrs );
 	}
 
 	/**
@@ -226,7 +258,56 @@ class FW_AO_Purger {
 		if ( ! is_string( $css ) || $css === '' ) {
 			return (string) $css;
 		}
-		return self::prune_keyframes( self::purge_block( $css, $tokens, $safelist ), $tokens, $safelist );
+		$css = self::prune_keyframes( self::purge_block( $css, $tokens, $safelist ), $tokens, $safelist );
+		return self::prune_font_faces( $css, $tokens );
+	}
+
+	/**
+	 * Drop @font-face blocks that embed a font nothing uses any more.
+	 *
+	 * An icon pack's stylesheet is mostly `.icon-x:before{content:..}` rules,
+	 * which the purge removes when the page has none of those icons - but its
+	 * @font-face has no selector, so it stayed. That is harmless for a face that
+	 * points at a file (the browser never fetches an unused font), and costly for
+	 * one that EMBEDS its font as a data: address: on one measured site a single
+	 * unused icon font was 148 KB of a purged sheet, downloaded by every visitor.
+	 *
+	 * A face is kept when its family name still appears anywhere in the rest of
+	 * the sheet (a crude test on purpose: any mention keeps it), or in the page's
+	 * own markup (collect_tokens() gathers those names).
+	 *
+	 * @param string $css
+	 * @param array  $tokens
+	 * @return string
+	 */
+	private static function prune_font_faces( $css, array $tokens ) {
+		if ( false === stripos( $css, '@font-face' ) || ! isset( $tokens['fonts'] ) ) {
+			return $css;
+		}
+		$pattern = '#@font-face\s*\{[^{}]*\}#i';
+		$rest    = strtolower( (string) preg_replace( $pattern, '', $css ) );
+		$fonts   = $tokens['fonts'];
+		$out     = preg_replace_callback(
+			$pattern,
+			function ( $m ) use ( $rest, $fonts ) {
+				// Only a face that embeds its font costs anything when unused.
+				if ( false === stripos( $m[0], 'url(data:' ) || ! preg_match( '#font-family\s*:\s*([^;}]+)#i', $m[0], $fm ) ) {
+					return $m[0];
+				}
+				$family = strtolower( trim( $fm[1], " \t\n\r'\"" ) );
+				if ( '' === $family || false !== strpos( $rest, $family ) ) {
+					return $m[0];
+				}
+				foreach ( $fonts as $value => $unused ) {
+					if ( false !== strpos( (string) $value, $family ) ) {
+						return $m[0];
+					}
+				}
+				return '';
+			},
+			$css
+		);
+		return is_string( $out ) ? $out : $css;
 	}
 
 	/**
@@ -446,16 +527,52 @@ class FW_AO_Purger {
 			return false;
 		}
 
+		// The safelist works at two levels.
+		//
+		// An entry the site owner added keeps any selector it matches, whole: that
+		// is what the setting promises.
+		//
+		// The built-in entries are judged per CLASS instead: a class they match is
+		// assumed to be on the page (JS adds it later), and every other class in
+		// the selector still has to be there. Matching them against the whole
+		// selector kept far too much - `.shop-notice.is-loading`, `.editor-x:hover`
+		// and `.checkout-row::before` all "matched" a state word or a pseudo-class,
+		// so entire stylesheets for parts that are not on the page survived. On one
+		// measured site the purged bundle was 755 KB, of which 450 KB was kept by
+		// these entries alone.
+		$assume = array();
+		$builtin = array_flip( self::default_safelist() );
 		foreach ( $safelist as $pattern ) {
+			if ( isset( $builtin[ $pattern ] ) ) {
+				$assume[] = $pattern;
+				continue;
+			}
 			if ( @preg_match( $pattern, $sel ) ) {
 				return true;
 			}
 		}
 
-		// An attribute selector usually keys off state that JS toggles after the
-		// page is scanned ([aria-expanded="true"], [data-state=open]). Keep.
+		// An attribute test usually keys off state that JS toggles after the page
+		// is scanned ([aria-expanded="true"], [data-state=open]), so it cannot be
+		// judged - but the classes beside it can. Take the test out and judge the
+		// rest; a selector that was nothing but an attribute test is then kept as
+		// "not judgeable". (It used to be kept outright, classes unseen.)
+		// One attribute test CAN be judged: a test on the class itself, which is how
+		// icon packs attach their font (`[class^="icon-"]`, `[class*=" icon-"]`).
+		// When no class on the page fits it, nothing can match the selector.
+		if ( false !== strpos( $sel, '[class' )
+			&& preg_match_all( '#\[class([\^*|$~]?)=\s*(["\']?)([^"\'\]]+)\2\s*\]#', $sel, $am, PREG_SET_ORDER ) ) {
+			foreach ( $am as $a ) {
+				if ( ! self::class_test_can_match( $a[1], trim( $a[3] ), $tokens ) ) {
+					return false;
+				}
+			}
+		}
+		if ( isset( $tokens['attrs'] ) && empty( $tokens['attrs']['data-icon'] ) && false !== strpos( $sel, '[data-icon' ) ) {
+			return false;
+		}
 		if ( false !== strpos( $sel, '[' ) ) {
-			return true;
+			$sel = preg_replace( '#\[(?:[^\]"\']|"[^"]*"|\'[^\']*\')*\]#', '', $sel );
 		}
 
 		// :is() and :where() must be looked INSIDE, not stripped.
@@ -483,7 +600,7 @@ class FW_AO_Purger {
 			foreach ( $groups[1] as $inner ) {
 				$any = false;
 				foreach ( self::split_selectors( $inner ) as $alt ) {
-					if ( self::tokens_present( $alt, $tokens ) ) {
+					if ( self::tokens_present( $alt, $tokens, $assume ) ) {
 						$any = true;
 						break;
 					}
@@ -504,7 +621,7 @@ class FW_AO_Purger {
 		$probe = preg_replace( '#(?<!\\\\):{1,2}[a-zA-Z-]+\([^()]*\)#', '', $sel );
 		$probe = preg_replace( '#(?<!\\\\):{1,2}[a-zA-Z-]+#', '', $probe );
 
-		return self::tokens_present( $probe, $tokens );
+		return self::tokens_present( $probe, $tokens, $assume );
 	}
 
 	/**
@@ -516,7 +633,7 @@ class FW_AO_Purger {
 	 * @param array  $tokens
 	 * @return bool
 	 */
-	private static function tokens_present( $sel, array $tokens ) {
+	private static function tokens_present( $sel, array $tokens, array $assume = array() ) {
 		// `~` delimiter for the id pattern: `#` is both the usual delimiter and
 		// the character we need to match, and `##...#` is an empty pattern.
 		$has_class = preg_match_all( '~\.((?:[\\\\].|[\w-])+)~', $sel, $cm );
@@ -528,20 +645,87 @@ class FW_AO_Purger {
 
 		if ( $has_class ) {
 			foreach ( $cm[1] as $class ) {
-				if ( ! isset( $tokens['classes'][ self::unescape( $class ) ] ) ) {
+				$class = self::unescape( $class );
+				if ( ! isset( $tokens['classes'][ $class ] ) && ! self::assumed( '.' . $class, $assume ) ) {
 					return false;
 				}
 			}
 		}
 		if ( $has_id ) {
 			foreach ( $im[1] as $id ) {
-				if ( ! isset( $tokens['ids'][ self::unescape( $id ) ] ) ) {
+				$id = self::unescape( $id );
+				if ( ! isset( $tokens['ids'][ $id ] ) && ! self::assumed( '#' . $id, $assume ) ) {
 					return false;
 				}
 			}
 		}
 
 		return true;
+	}
+
+	/**
+	 * Can `[class<op>=value]` match any class on the page? Lenient: `^=` and `|=`
+	 * accept the value at the start of ANY class, not only the first one.
+	 *
+	 * @param string $op     '', '^', '*', '|', '$' or '~'.
+	 * @param string $value
+	 * @param array  $tokens
+	 * @return bool
+	 */
+	private static function class_test_can_match( $op, $value, array $tokens ) {
+		static $memo = array();
+		if ( '' === $value ) {
+			return true;
+		}
+		$key = $op . '=' . $value;
+		if ( isset( $memo[ $key ] ) && $memo[ $key ][0] === count( $tokens['classes'] ) ) {
+			return $memo[ $key ][1];
+		}
+		$hit = false;
+		if ( '' === $op || '~' === $op ) {
+			$hit = isset( $tokens['classes'][ $value ] );
+		} else {
+			foreach ( $tokens['classes'] as $class => $unused ) {
+				$class = (string) $class;
+				$at    = strpos( $class, $value );
+				if ( false === $at ) {
+					continue;
+				}
+				if ( '*' === $op
+					|| ( ( '^' === $op || '|' === $op ) && 0 === $at )
+					|| ( '$' === $op && substr( $class, -strlen( $value ) ) === $value ) ) {
+					$hit = true;
+					break;
+				}
+			}
+		}
+		$memo[ $key ] = array( count( $tokens['classes'] ), $hit );
+		return $hit;
+	}
+
+	/**
+	 * Is this class or id one the built-in safelist says JS may add later?
+	 *
+	 * @param string   $name   With its `.` or `#`.
+	 * @param string[] $assume Built-in safelist patterns.
+	 * @return bool
+	 */
+	private static function assumed( $name, array $assume ) {
+		static $memo = array();
+		if ( ! $assume ) {
+			return false;
+		}
+		if ( isset( $memo[ $name ] ) ) {
+			return $memo[ $name ];
+		}
+		$hit = false;
+		foreach ( $assume as $pattern ) {
+			if ( @preg_match( $pattern, $name ) ) {
+				$hit = true;
+				break;
+			}
+		}
+		return $memo[ $name ] = $hit;
 	}
 
 	/**
@@ -636,6 +820,12 @@ class FW_AO_Purger {
 		$depth = 0;
 		$quote = '';
 		for ( $i = $from; $i < $len; $i++ ) {
+			// Jump to the next character that matters: walking a 1.8 MB bundle a
+			// byte at a time took seconds.
+			$i += strcspn( $css, '' === $quote ? "\"'/()" . $needle : $quote, $i );
+			if ( $i >= $len ) {
+				break;
+			}
 			$ch = $css[ $i ];
 			if ( '' !== $quote ) {
 				if ( $ch === $quote && '\\' !== $css[ $i - 1 ] ) {
@@ -672,6 +862,12 @@ class FW_AO_Purger {
 		$depth = 0;
 		$quote = '';
 		for ( $i = $open; $i < $len; $i++ ) {
+			// Jump to the next character that matters: walking a 1.8 MB bundle a
+			// byte at a time took seconds.
+			$i += strcspn( $css, '' === $quote ? "\"'/{}" : $quote, $i );
+			if ( $i >= $len ) {
+				break;
+			}
 			$ch = $css[ $i ];
 			if ( '' !== $quote ) {
 				if ( $ch === $quote && '\\' !== $css[ $i - 1 ] ) {
