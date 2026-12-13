@@ -479,6 +479,9 @@ if ( ! class_exists( 'FW_AO_Edge_Cache' ) ) :
 			if ( is_array( $pre ) ) {
 				$status = array_merge( $status, $pre, array( 'time' => time(), 'why' => (string) $why ) );
 				update_option( self::STATUS_OPTION, $status, false );
+				if ( ! empty( $status['ok'] ) ) {
+					do_action( 'fw_ao_edge_cache_purged', $status );
+				}
 				return $status;
 			}
 
@@ -539,6 +542,14 @@ if ( ! class_exists( 'FW_AO_Edge_Cache' ) ) :
 			}
 
 			update_option( self::STATUS_OPTION, $status, false );
+			if ( $status['ok'] ) {
+				/**
+				 * The CDN has dropped its copies of this site's pages.
+				 *
+				 * @param array $status ok / message / scope / time / why
+				 */
+				do_action( 'fw_ao_edge_cache_purged', $status );
+			}
 			return $status;
 		}
 

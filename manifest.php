@@ -5,6 +5,18 @@
 /**
  * Changelog ----------------------------------------------------------------
  *
+ * 1.2.5 - Warm pages after a clear (Caching tab, off by default, needs the
+ *         Cloudflare page cache). After each successful cache clear, FW_AO_Warm
+ *         fetches the home page, every page linked from a menu and any extra
+ *         addresses from the "Also warm" box (30 at most) from the site's own
+ *         public address, in WP-Cron, about half a minute later and in
+ *         time-boxed batches. A page that answers with its learning copy is
+ *         fetched once more, so the combined files and the per-page stylesheet
+ *         are rebuilt before a visitor arrives. A status line on the settings
+ *         screen reports the last run. New action fw_ao_edge_cache_purged fires
+ *         after a successful clear; filters fw_ao_warm_urls, fw_ao_warm_max and
+ *         fw_ao_warm_request_args adjust the list and the request.
+ *
  * 1.2.4 - Drop the emoji script (CSS tab housekeeping, off by default): removes
  *         WordPress's emoji detection script and stylesheet from the public
  *         site, feeds and email. AVIF now also reaches a picture element written
@@ -651,7 +663,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.2.4';
+$manifest['version']    = '1.2.5';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;

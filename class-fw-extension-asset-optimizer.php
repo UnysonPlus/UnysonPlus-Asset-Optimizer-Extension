@@ -13,6 +13,7 @@ require_once __DIR__ . '/includes/class-fw-ao-delay.php';
 require_once __DIR__ . '/includes/class-fw-ao-purger.php';
 require_once __DIR__ . '/includes/class-fw-ao-speculation.php';
 require_once __DIR__ . '/includes/class-fw-ao-edge-cache.php';
+require_once __DIR__ . '/includes/class-fw-ao-warm.php';
 
 class FW_Extension_Asset_Optimizer extends FW_Extension {
 
@@ -161,6 +162,15 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			);
 		} elseif ( is_admin() ) {
 			FW_AO_Edge_Cache::deactivate();
+		}
+
+		// Fetch the main pages again after each cache clear (opt-in), so the first
+		// visitor does not wait for WordPress to rebuild them. Only with the page
+		// cache on: a successful clear is what starts it.
+		if ( ! empty( $this->general_setting( 'edge_cache', false ) ) && ! empty( $this->general_setting( 'edge_cache_warm', false ) ) ) {
+			FW_AO_Warm::init( (string) $this->general_setting( 'edge_cache_warm_urls', '' ) );
+		} elseif ( is_admin() ) {
+			FW_AO_Warm::deactivate();
 		}
 
 		// Instant navigation (opt-in via the mode setting; 'auto' leaves core alone).
@@ -557,6 +567,44 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 						}
 						?>
 					</p>
+					<?php
+					if ( ! empty( $this->general_setting( 'edge_cache_warm', false ) ) ) :
+						$warm   = FW_AO_Warm::last_status();
+						$queued = FW_AO_Warm::queued();
+						?>
+						<p style="margin:0 0 .6em">
+							<strong><?php esc_html_e( 'Page warm-up', 'fw' ); ?>:</strong>
+							<?php
+							if ( $queued > 0 ) {
+								printf(
+									/* translators: %s: number of pages */
+									esc_html( _n( '%s page is waiting to be fetched; it starts within a minute of the next visit.', '%s pages are waiting to be fetched; it starts within a minute of the next visit.', $queued, 'fw' ) ),
+									esc_html( number_format_i18n( $queued ) )
+								);
+							} elseif ( ! $warm ) {
+								esc_html_e( 'ready. It runs after the next cache clear.', 'fw' );
+							} elseif ( empty( $warm['failed'] ) ) {
+								printf(
+									/* translators: 1: pages fetched, 2: pages in the list, 3: time ago */
+									esc_html__( '%1$s of %2$s pages fetched %3$s ago.', 'fw' ),
+									esc_html( number_format_i18n( (int) $warm['ok'] ) ),
+									esc_html( number_format_i18n( (int) $warm['total'] ) ),
+									esc_html( human_time_diff( (int) $warm['time'] ) )
+								);
+							} else {
+								printf(
+									/* translators: 1: pages fetched, 2: pages in the list, 3: time ago, 4: pages that failed, 5: error text */
+									'<span style="color:#b32d2e">' . esc_html__( '%1$s of %2$s pages fetched %3$s ago; %4$s could not be fetched (last error: %5$s).', 'fw' ) . '</span>',
+									esc_html( number_format_i18n( (int) $warm['ok'] ) ),
+									esc_html( number_format_i18n( (int) $warm['total'] ) ),
+									esc_html( human_time_diff( (int) $warm['time'] ) ),
+									esc_html( number_format_i18n( (int) $warm['failed'] ) ),
+									esc_html( (string) $warm['error'] )
+								);
+							}
+							?>
+						</p>
+					<?php endif; ?>
 				<?php endif; ?>
 				<p style="margin:0 0 .6em">
 					<strong><?php esc_html_e( 'Cache', 'fw' ); ?>:</strong>
