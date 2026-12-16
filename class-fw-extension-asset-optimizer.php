@@ -244,6 +244,11 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			add_action( 'template_redirect', array( $this, 'start_purge_buffer' ), 1 );
 		}
 
+		// A stylesheet seen for the first time is moved to where it will sit from
+		// the next view on (see mark_new_css_tag()). Registered after the buffer
+		// above, so it starts inside it and its pass runs first.
+		add_action( 'template_redirect', array( $this, 'start_new_css_buffer' ), 1 );
+
 		// Leave sections below the first screen unrendered until the visitor nears them (opt-in).
 		if ( $this->lazy_render_enabled() ) {
 			add_action( 'wp_head', array( $this, 'print_lazy_render_css' ), 99 );
@@ -3655,6 +3660,10 @@ JS;
 			$this->absorbed_css_handles[ $handle ] = true;
 		}
 
+		// From here on, a stylesheet that was not a candidate for this bundle is
+		// one the optimizer is seeing for the first time (see mark_new_css_tag()).
+		$this->css_candidates = $known;
+
 		// Inline delivery: print the bundle in a <style> in <head> instead of a <link>,
 		// so first paint doesn't wait on a second round trip. Same handle and cascade
 		// position either way; the cached file stays the source of truth. url()s are
@@ -3884,7 +3893,142 @@ JS;
 		if ( isset( $this->absorbed_css_handles[ $handle ] ) ) {
 			return '';
 		}
-		return $tag;
+		return $this->mark_new_css_tag( $tag, $handle );
+	}
+
+	/** Attribute that marks the tag of a stylesheet first seen on this view. */
+	const NEW_CSS_ATTR = 'data-fw-ao-new';
+
+	/** @var array|null handle => src considered for this request's bundle; null = no bundle built. */
+	private $css_candidates = null;
+
+	/** @var bool Whether the buffer that relocates first-seen stylesheet tags is running. */
+	private $new_css_buffer_on = false;
+
+	/** @var bool Whether any tag was marked on this request. */
+	private $new_css_marked = false;
+
+	/**
+	 * Start the buffer that relocates first-seen stylesheet tags, on a request
+	 * whose stylesheets are being combined.
+	 *
+	 * @internal
+	 */
+	public function start_new_css_buffer() {
+		if ( $this->new_css_buffer_on || ! $this->should_combine( 'css' ) ) {
+			return;
+		}
+		$this->new_css_buffer_on = true;
+		ob_start( array( $this, 'relocate_new_css_tags' ) );
+	}
+
+	/**
+	 * Mark the tag of a stylesheet the optimizer is seeing for the first time.
+	 *
+	 * Why: a stylesheet that is not in the bundle yet - a new element's CSS on its
+	 * first ever view, or (per-page scope) one enqueued while the content renders
+	 * on a page's first view - prints as its own tag AFTER the bundle, so it is
+	 * also after the presets, the generated customization CSS and the child theme
+	 * that sit at the bundle's end. From the next view it is INSIDE the bundle,
+	 * before all three. A custom rule with the same specificity as the element's
+	 * own rule therefore lost on the first view and won on every later one, and
+	 * the layout changed between the two. A page cache or a static export taken
+	 * on that first view kept the wrong one.
+	 *
+	 * Only a stylesheet that will join the bundle is marked: one that was a
+	 * candidate this time and stayed out (excluded, unreadable, another host) keeps
+	 * its place, since that IS its steady position. So is one that belongs at the
+	 * bundle's end anyway (presets, generated CSS, the child theme).
+	 *
+	 * @param string $tag
+	 * @param string $handle
+	 * @return string
+	 */
+	private function mark_new_css_tag( $tag, $handle ) {
+		if ( null === $this->css_candidates || ! $this->new_css_buffer_on || ! is_string( $tag ) || '' === $tag ) {
+			return $tag;
+		}
+		if ( $handle === self::COMBINED_CSS_HANDLE || isset( $this->css_candidates[ $handle ] ) ) {
+			return $tag;
+		}
+		$styles = wp_styles();
+		$reg    = isset( $styles->registered[ $handle ] ) ? $styles->registered[ $handle ] : null;
+		if ( ! $reg || empty( $reg->src ) ) {
+			return $tag;
+		}
+		$media = isset( $reg->args ) ? $reg->args : 'all';
+		if ( $media && 'all' !== $media ) {
+			return $tag;
+		}
+		$src = (string) preg_replace( '#\?.*$#', '', (string) $reg->src );
+		if ( '' === $src || $this->is_backend_css_handle( $handle, $src ) || $this->src_is_dead( $src ) ) {
+			return $tag;
+		}
+		$path = $this->url_to_path( $src );
+		if ( ! $path || ! is_readable( $path ) ) {
+			return $tag;
+		}
+		if ( 1 !== $this->css_theme_bucket( $handle, $src ) ) {
+			return $tag;
+		}
+		if ( in_array( $handle, $this->get_excluded_css_handles( array( $handle => $src ) ), true ) ) {
+			return $tag;
+		}
+
+		$marked = preg_replace( '#<link\b#i', '<link ' . self::NEW_CSS_ATTR, $tag, 1, $count );
+		if ( ! is_string( $marked ) || 1 !== $count ) {
+			return $tag;
+		}
+		$this->new_css_marked = true;
+		return $marked;
+	}
+
+	/**
+	 * Output-buffer pass: put every marked stylesheet tag that was printed after
+	 * the bundle just BEFORE it, where its rules will sit from the next view on
+	 * (below the presets, the generated CSS and the child theme). A marked tag
+	 * already printed before the bundle stays where it is.
+	 *
+	 * Every failure path returns the HTML with the marks removed and nothing moved.
+	 *
+	 * @internal
+	 * @param string $html
+	 * @return string
+	 */
+	public function relocate_new_css_tags( $html ) {
+		if ( ! $this->new_css_marked || ! is_string( $html ) || false === strpos( $html, self::NEW_CSS_ATTR ) ) {
+			return $html;
+		}
+		$attr  = preg_quote( self::NEW_CSS_ATTR, '#' );
+		$clean = function ( $s ) use ( $attr ) {
+			$out = preg_replace( '#(<link)\s+' . $attr . '\b#i', '$1', $s );
+			return is_string( $out ) ? $out : $s;
+		};
+		try {
+			$id = preg_quote( self::COMBINED_CSS_HANDLE, '#' );
+			if ( ! preg_match( '#<(?:link|style)\b[^>]*\bid=(["\'])' . $id . '-(?:inline-)?css\1[^>]*>#i', $html, $m, PREG_OFFSET_CAPTURE ) ) {
+				return $clean( $html );
+			}
+			$at     = $m[0][1];
+			$before = substr( $html, 0, $at );
+			$after  = substr( $html, $at );
+
+			$moved = '';
+			$after = preg_replace_callback(
+				'#<link\s+' . $attr . '\b[^>]*>\s*#i',
+				function ( $hit ) use ( &$moved ) {
+					$moved .= rtrim( $hit[0] ) . "\n";
+					return '';
+				},
+				$after
+			);
+			if ( ! is_string( $after ) ) {
+				return $clean( $html );
+			}
+			return $clean( $before . $moved . $after );
+		} catch ( Exception $e ) {
+			return $clean( $html );
+		}
 	}
 
 	/**
