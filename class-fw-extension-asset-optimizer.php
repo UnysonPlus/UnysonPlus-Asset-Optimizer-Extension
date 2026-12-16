@@ -3569,6 +3569,20 @@ JS;
 			foreach ( $this->late_page_css_handles( $known ) as $handle => $src ) {
 				$known[ $handle ] = $src;
 			}
+		} else {
+			// Site-wide scope builds from the remembered map, so a stylesheet that is
+			// queued right now but not in the map was left out for one view and kept
+			// its own tag at its early position, ahead of the whole bundle. That is
+			// every regenerated file whose name changes with its content: saving
+			// Theme Settings writes a new presets file, the map's entry points at
+			// the deleted one and is dropped as dead, and for one view the presets
+			// printed BEFORE the framework and shortcode CSS they are meant to
+			// override. It is already queued, so combine it on this view too.
+			foreach ( $this->get_page_css_handles() as $handle => $src ) {
+				if ( ! isset( $known[ $handle ] ) ) {
+					$known[ $handle ] = $src;
+				}
+			}
 		}
 		if ( empty( $known ) ) {
 			return;
@@ -3750,7 +3764,13 @@ JS;
 		// real frontend print order (see remember_all_seen_css_handles), and it
 		// is the same list on every page. So it gives a genuine cascade order
 		// that is also stable, which is exactly what the cache needs.
-		foreach ( array_keys( $this->get_known_css_handles() ) as $handle ) {
+		//
+		// The RAW map, not the filtered getter: a handle whose remembered file is
+		// gone (a regenerated file with a new name) is dropped by the getter, but
+		// its place in the order is still the right one for the file that replaced
+		// it, and it is where the handle will be again from the next view.
+		$recorded = get_option( self::KNOWN_CSS_HANDLES_OPTION, array() );
+		foreach ( array_keys( is_array( $recorded ) ? $recorded : array() ) as $handle ) {
 			if ( isset( $set[ $handle ] ) && ! isset( $ordered[ $handle ] ) ) {
 				$ordered[ $handle ] = true;
 			}
@@ -4049,6 +4069,18 @@ JS;
 			return;
 		}
 
+		// A front-end editor loads its own interface on top of the page: the
+		// options panels, every element's stylesheet, the icon fonts. Recording
+		// that view put all of it in the site-wide list, and so in the combined
+		// file every visitor downloads - one editing session took a real list
+		// from 59 stylesheets to 227 and the public file from 587 KB to 1.38 MB.
+		// The optimizer already stands down for these views; it must not learn
+		// from them either.
+		if ( $this->request_is_editor() || $this->request_is_login() ) {
+			return;
+		}
+		$this->forget_editor_handles();
+
 		// `done` is the actual print order (the true cascade order); list it
 		// first so the stored map - and therefore the settings list - reflects
 		// frontend order. Append any still-queued stragglers after.
@@ -4067,6 +4099,52 @@ JS;
 
 		$this->remember_css_handles( $wp_styles, $handles );
 		$this->remember_page_css_handles( $wp_styles, $handles );
+	}
+
+	/**
+	 * Is this the login screen? It prints its own stylesheets (the form's
+	 * buttons, the admin colour schemes, a login skin) through the same style
+	 * queue, and the sweep recorded them as if visitors' pages used them. Entries
+	 * already recorded are not seen again after this and drop out on their own
+	 * after HANDLE_STALE_DAYS.
+	 *
+	 * @return bool
+	 */
+	private function request_is_login() {
+		return did_action( 'login_init' ) > 0
+			|| ( isset( $GLOBALS['pagenow'] ) && 'wp-login.php' === $GLOBALS['pagenow'] );
+	}
+
+	/** Option: set once the lists recorded from editor views have been dropped. */
+	const EDITOR_LEAK_FIXED_OPTION = 'fw_ext_asset_optimizer_editor_leak_fixed';
+
+	/**
+	 * One-time repair for a site whose lists were filled by a front-end editor
+	 * view before the sweeps stopped recording those. The editor's own stylesheet
+	 * in the CSS list is the sign; the lists are then forgotten and learned again
+	 * from visitor views, starting with this one. The same thing "Re-scan" does,
+	 * without the person having to know it is needed.
+	 *
+	 * Runs on an ordinary front-end view only, from the CSS sweep.
+	 */
+	private function forget_editor_handles() {
+		if ( get_option( self::EDITOR_LEAK_FIXED_OPTION ) ) {
+			return;
+		}
+		update_option( self::EDITOR_LEAK_FIXED_OPTION, 1, true );
+
+		$known = get_option( self::KNOWN_CSS_HANDLES_OPTION, array() );
+		if ( ! is_array( $known ) || ( ! isset( $known['fw-live-editor'] ) && ! isset( $known['fw-live-editor-frame'] ) ) ) {
+			return;
+		}
+		foreach ( array( self::KNOWN_CSS_HANDLES_OPTION, self::KNOWN_JS_HANDLES_OPTION, self::SEEN_CSS_OPTION, self::SEEN_JS_OPTION ) as $option ) {
+			delete_option( $option );
+			wp_cache_delete( $option, 'options' );
+		}
+		$this->known_css_cache = null;
+		$this->known_js_cache  = null;
+		$this->forget_page_css_handles();
+		FW_AO_Edge_Cache::flag( 'optimizer lists rebuilt' );
 	}
 
 	/**
@@ -4798,6 +4876,11 @@ JS;
 		global $wp_scripts;
 
 		if ( ! ( $wp_scripts instanceof WP_Scripts ) ) {
+			return;
+		}
+
+		// Never learn from a front-end editor view or the login screen (see the CSS sweep).
+		if ( $this->request_is_editor() || $this->request_is_login() ) {
 			return;
 		}
 
