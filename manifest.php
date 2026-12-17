@@ -5,6 +5,19 @@
 /**
  * Changelog ----------------------------------------------------------------
  *
+ * 1.2.11 - Host web fonts on this site (CSS tab, off by default, `local_fonts`).
+ *          A stylesheet link to Google Fonts or Bunny Fonts is replaced by a
+ *          copy kept in uploads/unysonplus/asset-optimizer/fonts: the font
+ *          list goes into the page (or a local file when it is long), up to two
+ *          upright fonts for the site language's script are preloaded, and the
+ *          preconnect hints to the service are removed. The first view of a
+ *          page still uses the service; the copy is made after the response is
+ *          sent (a scheduled run is the safety net), renewed after 90 days and
+ *          removed by the Clear cache button. New class FW_AO_Fonts; filters
+ *          fw_ao_local_font_services, fw_ao_local_fonts_preload_max and
+ *          fw_ao_local_fonts_subset. Fonts named by an @import inside a CSS
+ *          file or loaded by a script are not covered.
+ *
  * 1.2.5 - Warm pages after a clear (Caching tab, off by default, needs the
  *         Cloudflare page cache). After each successful cache clear, FW_AO_Warm
  *         fetches the home page, every page linked from a menu and any extra
@@ -663,7 +676,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.2.10';
+$manifest['version']    = '1.2.11';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;

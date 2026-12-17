@@ -1,0 +1,101 @@
+<?php
+/**
+ * Standalone checks for FW_AO_Fonts. No WordPress and no network needed:
+ *
+ *   php tests/test-fonts.php
+ */
+define( 'FW', true );
+function apply_filters( $tag, $value ) { return $value; }
+function esc_url( $u ) { return $u; }
+function get_locale() { return 'en_US'; }
+function get_transient( $k ) { return false !== strpos( $k, '_lock_' ); } // so the queued download stops at once: no network here
+function wp_next_scheduled() { return true; }
+require __DIR__ . '/../includes/class-fw-ao-fonts.php';
+
+$pass = 0;
+$fail = 0;
+function check( $name, $got, $want ) {
+	global $pass, $fail;
+	if ( $got === $want ) { $pass++; echo "PASS  $name\n"; return; }
+	$fail++;
+	echo "FAIL  $name\n      got:  " . var_export( $got, true ) . "\n      want: " . var_export( $want, true ) . "\n";
+}
+
+$css = "/* latin-ext */\n@font-face {\n  font-family: 'Figtree';\n  font-style: normal;\n  font-weight: 300 900;\n  font-display: swap;\n  src: url(https://fonts.gstatic.com/s/figtree/v9/ext.woff2) format('woff2');\n  unicode-range: U+0100-02BA;\n}\n"
+	. "/* latin */\n@font-face {\n  font-family: 'Figtree';\n  font-style: normal;\n  font-weight: 300 900;\n  font-display: swap;\n  src: url(https://fonts.gstatic.com/s/figtree/v9/lat.woff2) format('woff2');\n  unicode-range: U+0000-00FF;\n}\n"
+	. "/* latin */\n@font-face {\n  font-family: 'Figtree';\n  font-style: italic;\n  font-weight: 300 900;\n  src: url(https://fonts.gstatic.com/s/figtree/v9/ital.woff2) format('woff2');\n}\n"
+	. "/* latin */\n@font-face {\n  font-family: 'Lora';\n  font-style: normal;\n  font-weight: 700;\n  src: url(https://fonts.gstatic.com/s/lora/v1/b.woff2) format('woff2');\n}\n"
+	. "/* latin */\n@font-face {\n  font-family: 'Lora';\n  font-style: normal;\n  font-weight: 400;\n  src: url(https://fonts.gstatic.com/s/lora/v1/r.woff2) format('woff2');\n}\n";
+
+// --- addresses ---------------------------------------------------------------
+check( 'an address from the page is decoded and given a scheme',
+	FW_AO_Fonts::normalise_url( '//fonts.googleapis.com/css2?family=A&#038;family=B&amp;display=swap' ),
+	'https://fonts.googleapis.com/css2?family=A&family=B&display=swap' );
+check( 'another host is not a font service', FW_AO_Fonts::normalise_url( 'https://example.com/css2?family=A' ), '' );
+check( 'a host that only starts like one is refused', FW_AO_Fonts::normalise_url( 'https://fonts.googleapis.com.evil.test/css' ), '' );
+check( 'a font file gets a local name', (bool) preg_match( '#^[0-9a-f]{8}-lat\.woff2$#', FW_AO_Fonts::local_name( 'https://fonts.gstatic.com/s/figtree/v9/lat.woff2' ) ), true );
+check( 'a file that is not a font gets none', FW_AO_Fonts::local_name( 'https://fonts.gstatic.com/s/x/evil.php' ), '' );
+check( 'nor does a path that tries to climb', FW_AO_Fonts::local_name( 'https://fonts.gstatic.com/s/../../x.php%00.woff2/' ) === '' || false === strpos( FW_AO_Fonts::local_name( 'https://fonts.gstatic.com/s/../../x.php%00.woff2/' ), '/' ), true );
+
+// --- reading the list --------------------------------------------------------
+$faces = FW_AO_Fonts::parse_css( $css );
+check( 'every rule is read', count( $faces ), 5 );
+check( 'with its script', $faces[0]['subset'] . ',' . $faces[1]['subset'], 'latin-ext,latin' );
+check( 'its family, style and weight', $faces[2]['family'] . '|' . $faces[2]['style'] . '|' . $faces[1]['weight'], 'Figtree|italic|300 900' );
+
+// --- rewriting ---------------------------------------------------------------
+list( $local, $files ) = FW_AO_Fonts::localise_css( $css, 'https://fonts.googleapis.com/css2?family=Figtree', 'https://site.test/f', array( 'fonts.gstatic.com' ) );
+check( 'every font file is listed for download', count( $files ), 5 );
+check( 'no address of the service is left', false === strpos( $local, 'gstatic' ), true );
+check( 'the local address is used', substr_count( $local, 'url(https://site.test/f/' ), 5 );
+check( 'unicode-range is kept', false !== strpos( $local, 'unicode-range: U+0000-00FF' ), true );
+
+list( $l2, $f2 ) = FW_AO_Fonts::localise_css(
+	"@font-face{font-family:'A';src:url(/a/a.woff2) format('woff2'),url(/a/a.woff) format('woff')}@font-face{font-family:'B';src:url(https://elsewhere.test/b.woff2)}",
+	'https://fonts.bunny.net/css?family=a', 'https://site.test/f', array( 'fonts.bunny.net' ) );
+check( 'the older format is dropped where woff2 is offered, and a relative address is resolved', array_keys( $f2 ), array( 'https://fonts.bunny.net/a/a.woff2' ) );
+check( 'a file on a host that is not the service stays where it is', false !== strpos( $l2, 'url(https://elsewhere.test/b.woff2)' ), true );
+
+// --- what to preload ---------------------------------------------------------
+$pre = FW_AO_Fonts::pick_preloads( $local, 'latin', 2 );
+check( 'one upright file per family, for the page\'s script', count( $pre ), 2 );
+check( 'the variable font\'s latin file first', (bool) preg_match( '#-lat\.woff2$#', $pre[0] ), true );
+check( 'and the regular weight of a family with separate weights', (bool) preg_match( '#-r\.woff2$#', $pre[1] ), true );
+check( 'none when the limit is 0', FW_AO_Fonts::pick_preloads( $local, 'latin', 0 ), array() );
+check( 'a site in Russian preloads Cyrillic', FW_AO_Fonts::subset_for_locale( 'ru_RU' ), 'cyrillic' );
+check( 'a site in English preloads Latin', FW_AO_Fonts::subset_for_locale( 'en_GB' ), 'latin' );
+
+// --- the page ----------------------------------------------------------------
+$dir = sys_get_temp_dir() . '/fw-ao-fonts-test-' . getmypid();
+@mkdir( $dir );
+$href = 'https://fonts.googleapis.com/css2?family=Figtree:wght@300..900&#038;family=Lora:wght@400;700&#038;display=swap';
+$page = '<html><head><meta charset="utf-8"><link rel="preconnect" href="https://fonts.googleapis.com" /><link href="https://fonts.gstatic.com" crossorigin rel="preconnect" />'
+	. '<link rel="stylesheet" href="/main.css"><link href="' . $href . '" rel="stylesheet" media="print" onload="this.media=\'all\'"><noscript><link href="' . $href . '" rel="stylesheet"></noscript>'
+	. '</head><body><p>Hello</p></body></html>';
+
+check( 'with no copy yet the page is left as it is', FW_AO_Fonts::filter( $page, $dir, 'https://site.test/f' ), $page );
+
+file_put_contents( $dir . '/' . FW_AO_Fonts::key( FW_AO_Fonts::normalise_url( $href ) ) . '.css', $local );
+$out = FW_AO_Fonts::filter( $page, $dir, 'https://site.test/f' );
+check( 'with a copy, nothing on the page names the service', (bool) preg_match( '#googleapis|gstatic#', $out ), false );
+check( 'the font list is in the page', substr_count( $out, '<style id="fw-ao-fonts-' ), 1 );
+check( 'two fonts are preloaded', substr_count( $out, 'rel="preload" as="font" type="font/woff2"' ), 2 );
+check( 'before the first stylesheet', strpos( $out, 'rel="preload" as="font"' ) < strpos( $out, '/main.css' ), true );
+check( 'the empty no-script block is gone', false === strpos( $out, '<noscript' ), true );
+check( 'the rest of the page is untouched', false !== strpos( $out, '<link rel="stylesheet" href="/main.css">' ) && false !== strpos( $out, '<body><p>Hello</p></body>' ), true );
+
+$two = str_replace( '</head>', '<link rel="stylesheet" href="https://fonts.bunny.net/css?family=other"></head>', $page );
+$out = FW_AO_Fonts::filter( $two, $dir, 'https://site.test/f' );
+check( 'while one list has no copy yet, the hints to the services stay', substr_count( $out, 'rel="preconnect"' ) + substr_count( $out, "rel=preconnect" ), 2 );
+check( 'and that list keeps its link', false !== strpos( $out, 'https://fonts.bunny.net/css?family=other' ), true );
+
+file_put_contents( $dir . '/' . FW_AO_Fonts::key( FW_AO_Fonts::normalise_url( $href ) ) . '.css', $local . str_repeat( ' ', FW_AO_Fonts::INLINE_MAX ) );
+$out = FW_AO_Fonts::filter( $page, $dir, 'https://site.test/f' );
+check( 'a long font list is linked as a local file', (bool) preg_match( '#<link rel="stylesheet" href="https://site\.test/f/[0-9a-f]{16}\.css"#', $out ), true );
+
+FW_AO_Fonts::clear( $dir );
+check( 'clearing removes the copies', count( glob( $dir . '/*' ) ), 0 );
+@rmdir( $dir );
+
+echo "\n$pass passed, $fail failed\n";
+exit( $fail ? 1 : 0 );

@@ -374,6 +374,12 @@ $options = array(
 								'desc'  => __( 'Some elements write their own CSS while the page is being built, and it ends up at the bottom of the page &mdash; after the browser has already drawn them. Rules that decide how wide an element is, or whether it is centred, then arrive too late, and the element visibly jumps into place. On a measured page the hero was drawn against the left edge and then jumped 360 pixels across when its CSS finally loaded; that single jump accounted for the entire layout-shift score on that page. Switching this on collects those blocks and puts them in the page head, where they belong, so everything is drawn in its final position the first time. The page looks exactly the same once loaded &mdash; it just stops moving while it gets there.', 'fw' ),
 								'value' => false,
 							),
+							'local_fonts' => array(
+								'type'  => 'switch',
+								'label' => __( 'Host web fonts on this site', 'fw' ),
+								'desc'  => __( 'Keep a copy of the fonts your pages take from a font service (Google Fonts or Bunny Fonts) on your own site, and serve that copy. A font from a service costs a visitor a stylesheet on the service\'s server, then a connection to a second server, and only then the font files; from your own site the list of fonts is part of the page, the files come over the connection that is already open, and the one or two fonts the first screen needs are requested before anything else. Visitors\' browsers also stop contacting the font service at all. <strong>How it works:</strong> the first view of a page after switching this on still uses the service, and the copy is made in the background; views after that use it. The copy is renewed every 90 days, and <em>Clear cache</em> on this screen removes it so it is made again. <strong>Worth knowing:</strong> only fonts linked as a stylesheet are covered &mdash; a font service named inside a CSS file with <code>@import</code>, or loaded by a script, is left as it is. If your site is in a language that is not written in Latin letters, check the first screen: the fonts requested early are chosen from the site language.', 'fw' ),
+								'value' => false,
+							),
 							'async_font_css' => array(
 								'type'  => 'switch',
 								'label' => __( 'Load web-font stylesheets without blocking', 'fw' ),

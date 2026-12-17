@@ -1,0 +1,452 @@
+<?php if ( ! defined( 'FW' ) ) {
+	die( 'Forbidden' );
+}
+
+/**
+ * Serve web fonts from this site instead of a font service.
+ *
+ * A page that takes its fonts from a font service pays for it three times: a
+ * stylesheet on the service's own server, then a connection to a second server
+ * for the font files, and only then the files themselves, which the browser
+ * could not know about until the stylesheet arrived. A copy kept on this site
+ * needs none of that: the list of fonts is written into the page, the files come
+ * over the connection that is already open, and the one or two files the first
+ * screen needs can be asked for before anything else.
+ *
+ * How it works, on the finished page:
+ *
+ *  - filter()   finds each stylesheet link to a font service. When a local copy
+ *               exists, the link is replaced by that copy (in the page when it
+ *               is small, as a file on this site when it is not), the first
+ *               fonts are preloaded and the hints to the service are removed.
+ *               When there is none yet, the page is left as it is and the copy
+ *               is made after the response has been sent, so no visitor waits
+ *               for a download from another server.
+ *  - fetch()    downloads the service's stylesheet and every font file it names,
+ *               rewrites the addresses and stores the result. The stylesheet is
+ *               written last, so a half-finished copy is never served.
+ *
+ * Only stylesheet links are handled. A font service named by an @import inside
+ * a CSS file, or loaded by a script, is left alone.
+ */
+if ( ! class_exists( 'FW_AO_Fonts' ) ) :
+class FW_AO_Fonts {
+
+	const CRON_HOOK   = 'fw_ao_fetch_fonts';
+	const MAX_FILES   = 400;
+	const MAX_BYTES   = 3145728; // one font file
+	const INLINE_MAX  = 12288;   // a longer list of fonts is linked as a file
+	const REFRESH_AGE = 7776000; // 90 days
+	/** Sent to the service so it answers with woff2 files split by script, as it does for a current browser. */
+	const USER_AGENT  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+	/** Links waiting for a local copy, collected while the page is filtered. */
+	private static $queue = array();
+	private static $hooked = false;
+
+	/** Services whose stylesheets can be copied: stylesheet host => hosts its font files may come from. */
+	public static function services() {
+		/**
+		 * @param array $services Stylesheet host => list of hosts the font files may be downloaded from.
+		 */
+		return (array) apply_filters( 'fw_ao_local_font_services', array(
+			'fonts.googleapis.com' => array( 'fonts.gstatic.com' ),
+			'fonts.bunny.net'      => array( 'fonts.bunny.net' ),
+		) );
+	}
+
+	/** The address as it is fetched: entities decoded, a scheme added. Empty when it is not a font service's. */
+	public static function normalise_url( $url ) {
+		$url = trim( html_entity_decode( (string) $url, ENT_QUOTES, 'UTF-8' ) );
+		if ( 0 === strpos( $url, '//' ) ) {
+			$url = 'https:' . $url;
+		}
+		$url = preg_replace( '#^http://#i', 'https://', $url );
+		$host = strtolower( (string) parse_url( $url, PHP_URL_HOST ) );
+		return isset( self::services()[ $host ] ) ? $url : '';
+	}
+
+	/** The name a link's local copy is stored under. */
+	public static function key( $url ) {
+		return substr( md5( $url ), 0, 16 );
+	}
+
+	/**
+	 * Read the @font-face rules of a font service's stylesheet.
+	 *
+	 * @param string $css
+	 * @return array[] One entry per rule: subset (the comment above it), family, style, weight, urls, rule.
+	 */
+	public static function parse_css( $css ) {
+		$faces = array();
+		if ( ! preg_match_all( '#(?:/\*\s*([a-z0-9\[\]_-]+)\s*\*/\s*)?@font-face\s*\{([^{}]*)\}#i', (string) $css, $m, PREG_SET_ORDER ) ) {
+			return $faces;
+		}
+		foreach ( $m as $r ) {
+			$body = $r[2];
+			$get  = function ( $prop ) use ( $body ) {
+				return preg_match( '#(?:^|[;{\s])' . $prop . '\s*:\s*([^;]+)#i', $body, $v ) ? trim( $v[1], " \t\r\n'\"" ) : '';
+			};
+			$urls = array();
+			if ( preg_match_all( '#url\(\s*([\'"]?)([^\'")]+)\1\s*\)#i', $body, $u ) ) {
+				$urls = $u[2];
+			}
+			$faces[] = array(
+				'subset' => strtolower( $r[1] ),
+				'family' => $get( 'font-family' ),
+				'style'  => strtolower( $get( 'font-style' ) ) ?: 'normal',
+				'weight' => $get( 'font-weight' ) ?: '400',
+				'urls'   => $urls,
+				'rule'   => $r[0],
+			);
+		}
+		return $faces;
+	}
+
+	/**
+	 * Where a font file is kept on this site: a short hash of its address, then its own name.
+	 *
+	 * @param string $url
+	 * @return string File name, or '' for an address that is not a font file.
+	 */
+	public static function local_name( $url ) {
+		$path = (string) parse_url( $url, PHP_URL_PATH );
+		$base = preg_replace( '#[^A-Za-z0-9._-]#', '', basename( $path ) );
+		if ( ! preg_match( '#\.(woff2|woff|ttf|otf)$#i', $base ) ) {
+			return '';
+		}
+		return substr( md5( $url ), 0, 8 ) . '-' . substr( $base, -80 );
+	}
+
+	/**
+	 * Rewrite a service's stylesheet to name the local files.
+	 *
+	 * Where a rule offers the same font as woff2 and in an older format, only woff2 is kept: every browser
+	 * that can run this page reads it, and the older file would be one more download to store.
+	 *
+	 * @param string   $css
+	 * @param string   $base     The stylesheet's own address (for relative font addresses).
+	 * @param string   $url_base Public address of the local font folder, no trailing slash.
+	 * @param string[] $hosts    Hosts a font file may come from.
+	 * @return array [ css, files ] where files is remote address => local file name.
+	 */
+	public static function localise_css( $css, $base, $url_base, array $hosts ) {
+		$files = array();
+		$css   = preg_replace_callback( '#@font-face\s*\{[^{}]*\}#i', function ( $rule ) {
+			if ( false === stripos( $rule[0], '.woff2' ) ) {
+				return $rule[0];
+			}
+			// Drop the other formats from a src list that has woff2.
+			return preg_replace_callback( '#(src\s*:)([^;}]+)#i', function ( $s ) {
+				$parts = preg_split( '#,(?![^()]*\))#', $s[2] );
+				$keep  = array_filter( $parts, function ( $p ) { return false !== stripos( $p, '.woff2' ); } );
+				return $keep ? $s[1] . implode( ',', $keep ) : $s[0];
+			}, $rule[0] );
+		}, (string) $css );
+
+		$css = preg_replace_callback( '#url\(\s*([\'"]?)([^\'")]+)\1\s*\)#i', function ( $m ) use ( &$files, $base, $url_base, $hosts ) {
+			$u = trim( $m[2] );
+			if ( 0 === stripos( $u, 'data:' ) ) {
+				return $m[0];
+			}
+			if ( 0 === strpos( $u, '//' ) ) {
+				$u = 'https:' . $u;
+			} elseif ( ! preg_match( '#^https?://#i', $u ) ) {
+				$root = preg_replace( '#^(https?://[^/]+).*$#i', '$1', $base );
+				$u    = '/' === substr( $u, 0, 1 ) ? $root . $u : preg_replace( '#[^/]*(\?.*)?$#', '', $base ) . $u;
+			}
+			$host = strtolower( (string) parse_url( $u, PHP_URL_HOST ) );
+			$name = in_array( $host, $hosts, true ) ? self::local_name( $u ) : '';
+			if ( '' === $name ) {
+				return $m[0];
+			}
+			$files[ $u ] = $name;
+			return 'url(' . $url_base . '/' . $name . ')';
+		}, $css );
+
+		return array( trim( preg_replace( '#\s+#', ' ', $css ) ), $files );
+	}
+
+	/** The script the first screen is most likely written in, from the site's language. */
+	public static function subset_for_locale( $locale ) {
+		$lang = strtolower( substr( (string) $locale, 0, 2 ) );
+		$map  = array(
+			'ru' => 'cyrillic', 'uk' => 'cyrillic', 'bg' => 'cyrillic', 'sr' => 'cyrillic', 'mk' => 'cyrillic', 'be' => 'cyrillic', 'kk' => 'cyrillic',
+			'el' => 'greek', 'vi' => 'vietnamese', 'he' => 'hebrew', 'ar' => 'arabic', 'fa' => 'arabic', 'th' => 'thai',
+		);
+		return isset( $map[ $lang ] ) ? $map[ $lang ] : 'latin';
+	}
+
+	/**
+	 * The font files worth asking for before anything else: for each family, in the order the stylesheet
+	 * names them, its upright file for the page's script (the regular weight when weights are separate files).
+	 *
+	 * @param string $css    A localised stylesheet.
+	 * @param string $subset
+	 * @param int    $max
+	 * @return string[] Addresses.
+	 */
+	public static function pick_preloads( $css, $subset, $max ) {
+		$best = array();
+		foreach ( self::parse_css( $css ) as $f ) {
+			if ( 'normal' !== $f['style'] || empty( $f['urls'] ) || '' === $f['family'] ) {
+				continue;
+			}
+			// A stylesheet without subset comments has one rule per font: take it.
+			if ( '' !== $f['subset'] && $f['subset'] !== $subset ) {
+				continue;
+			}
+			$w = $f['weight'];
+			// A variable font covers a range; otherwise the nearer to regular the better.
+			$score = false !== strpos( $w, ' ' ) ? 0 : abs( (int) $w - 400 );
+			if ( ! isset( $best[ $f['family'] ] ) || $score < $best[ $f['family'] ][0] ) {
+				$best[ $f['family'] ] = array( $score, $f['urls'][0] );
+			}
+		}
+		$out = array();
+		foreach ( $best as $b ) {
+			if ( count( $out ) >= $max ) {
+				break;
+			}
+			if ( preg_match( '#\.woff2(\?|$)#i', $b[1] ) ) {
+				$out[] = $b[1];
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Replace the page's links to a font service with the local copy.
+	 *
+	 * @param string $html
+	 * @param string $dir  Local font folder (absolute path, no trailing slash).
+	 * @param string $url  Its public address (no trailing slash).
+	 * @return string
+	 */
+	public static function filter( $html, $dir, $url ) {
+		$services = self::services();
+		if ( empty( $services ) || '' === $dir ) {
+			return $html;
+		}
+		$alt = implode( '|', array_map( function ( $h ) { return preg_quote( $h, '#' ); }, array_keys( $services ) ) );
+		if ( ! preg_match( '#(?:' . $alt . ')#i', $html ) ) {
+			return $html;
+		}
+
+		// Leave <noscript> blocks out of the search; they are dealt with at the end.
+		$held = array();
+		$work = preg_replace_callback( '#<noscript\b[^>]*>.*?</noscript>#is', function ( $m ) use ( &$held ) {
+			$held[] = $m[0];
+			return '<!--fw-ao-fns-' . ( count( $held ) - 1 ) . '-->';
+		}, $html );
+		if ( null === $work ) {
+			return $html;
+		}
+
+		$done     = array(); // normalised address => true, for the links replaced
+		$missed   = false;
+		$preloads = array();
+		/** @param int $max How many font files to preload (0 = none). */
+		$max    = max( 0, (int) apply_filters( 'fw_ao_local_fonts_preload_max', 2 ) );
+		/** @param string $subset The script whose files are preloaded ("latin", "cyrillic", ...). */
+		$subset = (string) apply_filters( 'fw_ao_local_fonts_subset', self::subset_for_locale( function_exists( 'get_locale' ) ? get_locale() : 'en_US' ) );
+
+		$pattern = '#<link\b[^>]*\bhref=([\'"])((?:https?:)?//(?:' . $alt . ')/[^\'"]*)\1[^>]*>#i';
+		$work    = preg_replace_callback( $pattern, function ( $m ) use ( $dir, $url, &$done, &$missed, &$preloads, $max, $subset ) {
+			if ( ! preg_match( '#\brel=([\'"])stylesheet\1#i', $m[0] ) ) {
+				return $m[0]; // a preconnect or preload: handled once the stylesheets are known
+			}
+			$remote = self::normalise_url( $m[2] );
+			if ( '' === $remote ) {
+				return $m[0];
+			}
+			$file = $dir . '/' . self::key( $remote ) . '.css';
+			if ( ! is_file( $file ) ) {
+				$missed = true;
+				self::want( $remote, $dir, $url );
+				return $m[0];
+			}
+			if ( isset( $done[ $remote ] ) ) {
+				return ''; // the same list twice
+			}
+			$css = (string) @file_get_contents( $file );
+			if ( '' === $css ) {
+				$missed = true;
+				return $m[0];
+			}
+			if ( filemtime( $file ) < time() - self::REFRESH_AGE ) {
+				self::want( $remote, $dir, $url ); // the copy is still served meanwhile
+			}
+			$done[ $remote ] = true;
+			foreach ( self::pick_preloads( $css, $subset, $max ) as $p ) {
+				if ( count( $preloads ) < $max && ! in_array( $p, $preloads, true ) ) {
+					$preloads[] = $p;
+				}
+			}
+			if ( strlen( $css ) <= self::INLINE_MAX ) {
+				return '<style id="fw-ao-fonts-' . self::key( $remote ) . '">' . str_replace( '</', '<\/', $css ) . '</style>';
+			}
+			return '<link rel="stylesheet" href="' . esc_url( $url . '/' . self::key( $remote ) . '.css' ) . '" media="all">';
+		}, $work );
+		if ( null === $work ) {
+			return $html;
+		}
+
+		if ( $done ) {
+			// With every font list local, the hints to the service only open connections nothing uses.
+			if ( ! $missed ) {
+				$hosts = array();
+				foreach ( $services as $css_host => $file_hosts ) {
+					$hosts = array_merge( $hosts, array( $css_host ), $file_hosts );
+				}
+				$halt = implode( '|', array_map( function ( $h ) { return preg_quote( $h, '#' ); }, array_unique( $hosts ) ) );
+				$work = preg_replace( '#<link\b(?=[^>]*\brel=([\'"])(?:preconnect|dns-prefetch)\1)[^>]*\bhref=([\'"])(?:https?:)?//(?:' . $halt . ')/?\2[^>]*>\s*#i', '', $work );
+			}
+			if ( $preloads ) {
+				$tags = '';
+				foreach ( $preloads as $p ) {
+					$tags .= '<link rel="preload" as="font" type="font/woff2" href="' . esc_url( $p ) . '" crossorigin>' . "\n";
+				}
+				// Before the first stylesheet or style of the head, so the request leaves early.
+				$n    = 0;
+				$work = preg_replace( '#(<head\b[^>]*>.*?)(<link\b[^>]*\brel=([\'"])stylesheet\3|<style\b)#is', '$1' . str_replace( '$', '\$', $tags ) . '$2', $work, 1, $n );
+			}
+		}
+
+		foreach ( $held as $i => $block ) {
+			if ( $done ) {
+				// A no-script copy of a link that is now local.
+				$block = preg_replace_callback( $pattern, function ( $m ) use ( $done ) {
+					return isset( $done[ self::normalise_url( $m[2] ) ] ) ? '' : $m[0];
+				}, $block );
+				if ( preg_match( '#^<noscript\b[^>]*>\s*</noscript>$#is', $block ) ) {
+					$block = '';
+				}
+			}
+			$work = str_replace( '<!--fw-ao-fns-' . $i . '-->', $block, $work );
+		}
+		return $work;
+	}
+
+	/** Ask for a local copy of this font list, once the page has been sent. */
+	private static function want( $remote, $dir, $url ) {
+		$key = self::key( $remote );
+		if ( isset( self::$queue[ $key ] ) || get_transient( 'fw_ao_fonts_fail_' . $key ) ) {
+			return;
+		}
+		self::$queue[ $key ] = array( $remote, $dir, $url );
+		// The scheduled run is the safety net when this request cannot do it itself.
+		if ( function_exists( 'wp_next_scheduled' ) && ! wp_next_scheduled( self::CRON_HOOK, array( $remote ) ) ) {
+			wp_schedule_single_event( time() + 30, self::CRON_HOOK, array( $remote ) );
+		}
+		if ( ! self::$hooked ) {
+			self::$hooked = true;
+			register_shutdown_function( array( __CLASS__, 'run_queue' ) );
+		}
+	}
+
+	/** @internal */
+	public static function run_queue() {
+		if ( empty( self::$queue ) ) {
+			return;
+		}
+		// Let the visitor go first where the server allows it.
+		if ( function_exists( 'fastcgi_finish_request' ) ) {
+			@fastcgi_finish_request();
+		} elseif ( function_exists( 'litespeed_finish_request' ) ) {
+			@litespeed_finish_request();
+		}
+		@ignore_user_abort( true );
+		foreach ( self::$queue as $job ) {
+			self::fetch( $job[0], $job[1], $job[2] );
+		}
+		self::$queue = array();
+	}
+
+	/**
+	 * Download a font list and its files.
+	 *
+	 * @param string $remote A normalised address (see normalise_url()).
+	 * @param string $dir
+	 * @param string $url
+	 * @return true|string True, or the reason it failed.
+	 */
+	public static function fetch( $remote, $dir, $url ) {
+		$remote = self::normalise_url( $remote );
+		if ( '' === $remote || '' === $dir ) {
+			return 'not a font service address';
+		}
+		$key = self::key( $remote );
+		if ( get_transient( 'fw_ao_fonts_lock_' . $key ) ) {
+			return 'already being fetched';
+		}
+		set_transient( 'fw_ao_fonts_lock_' . $key, 1, 5 * MINUTE_IN_SECONDS );
+		$result = self::fetch_now( $remote, $dir, $url, $key );
+		delete_transient( 'fw_ao_fonts_lock_' . $key );
+		if ( true !== $result ) {
+			// Do not ask the service again on every page view.
+			set_transient( 'fw_ao_fonts_fail_' . $key, $result, HOUR_IN_SECONDS );
+		}
+		return $result;
+	}
+
+	private static function fetch_now( $remote, $dir, $url, $key ) {
+		if ( ! wp_mkdir_p( $dir ) ) {
+			return 'the font folder could not be made';
+		}
+		$host  = strtolower( (string) parse_url( $remote, PHP_URL_HOST ) );
+		$hosts = self::services()[ $host ];
+		$res   = wp_safe_remote_get( $remote, array( 'timeout' => 15, 'user-agent' => self::USER_AGENT ) );
+		if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) ) {
+			return 'the font list could not be downloaded';
+		}
+		$css = (string) wp_remote_retrieve_body( $res );
+		if ( false === stripos( $css, '@font-face' ) || strlen( $css ) > 2097152 ) {
+			return 'the font list is not a list of fonts';
+		}
+		list( $local, $files ) = self::localise_css( $css, $remote, $url, $hosts );
+		if ( empty( $files ) || count( $files ) > self::MAX_FILES ) {
+			return empty( $files ) ? 'the font list names no font files' : 'the font list names too many files';
+		}
+		foreach ( $files as $from => $name ) {
+			$to = $dir . '/' . $name;
+			if ( is_file( $to ) && filesize( $to ) > 0 ) {
+				continue;
+			}
+			$r = wp_safe_remote_get( $from, array( 'timeout' => 20, 'user-agent' => self::USER_AGENT, 'limit_response_size' => self::MAX_BYTES + 1 ) );
+			if ( is_wp_error( $r ) || 200 !== (int) wp_remote_retrieve_response_code( $r ) ) {
+				return 'a font file could not be downloaded';
+			}
+			$data = (string) wp_remote_retrieve_body( $r );
+			if ( '' === $data || strlen( $data ) > self::MAX_BYTES ) {
+				return 'a font file is empty or too large';
+			}
+			// A woff2 file says so in its first four bytes; anything else under that name is not stored.
+			if ( preg_match( '#\.woff2$#i', $name ) && 'wOF2' !== substr( $data, 0, 4 ) ) {
+				return 'a font file is not a font';
+			}
+			if ( false === @file_put_contents( $to . '.tmp', $data ) || ! @rename( $to . '.tmp', $to ) ) {
+				@unlink( $to . '.tmp' );
+				return 'a font file could not be saved';
+			}
+		}
+		// Last, so the list is only served once every file it names is here.
+		$out = $dir . '/' . $key . '.css';
+		if ( false === @file_put_contents( $out . '.tmp', $local ) || ! @rename( $out . '.tmp', $out ) ) {
+			@unlink( $out . '.tmp' );
+			return 'the font list could not be saved';
+		}
+		return true;
+	}
+
+	/** Remove every local font, so the next page views fetch them again. */
+	public static function clear( $dir ) {
+		if ( '' === $dir || ! is_dir( $dir ) ) {
+			return;
+		}
+		foreach ( (array) glob( $dir . '/*.{css,woff2,woff,ttf,otf,tmp}', GLOB_BRACE ) as $f ) {
+			@unlink( $f );
+		}
+	}
+}
+endif;

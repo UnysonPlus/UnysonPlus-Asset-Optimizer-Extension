@@ -14,6 +14,7 @@ require_once __DIR__ . '/includes/class-fw-ao-purger.php';
 require_once __DIR__ . '/includes/class-fw-ao-speculation.php';
 require_once __DIR__ . '/includes/class-fw-ao-edge-cache.php';
 require_once __DIR__ . '/includes/class-fw-ao-warm.php';
+require_once __DIR__ . '/includes/class-fw-ao-fonts.php';
 
 class FW_Extension_Asset_Optimizer extends FW_Extension {
 
@@ -95,6 +96,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		add_action( 'deactivated_plugin', array( $this, 'purge_all' ) );
 		add_action( 'upgrader_process_complete', array( $this, 'purge_all' ) );
 		add_action( 'admin_post_' . self::ACTION_CLEAR_CACHE, array( $this, 'handle_clear_cache' ) );
+		// The safety net for a font copy the page view itself could not make (see FW_AO_Fonts::want()).
+		add_action( FW_AO_Fonts::CRON_HOOK, array( $this, '_fetch_local_fonts' ) );
 		add_action( 'admin_post_' . self::ACTION_RESCAN, array( $this, 'handle_rescan' ) );
 		add_action( 'admin_post_' . self::ACTION_CLEAR_EDGE, array( $this, 'handle_clear_edge' ) );
 
@@ -240,7 +243,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		// finished HTML, so they share a single ob_start rather than nesting two.
 		if ( $this->purge_enabled() || $this->preload_lcp_enabled() || $this->hoist_styles_enabled()
 			|| $this->critical_css_enabled() || $this->inline_small_css_enabled()
-			|| $this->avif_enabled() || $this->async_font_css_enabled() || $this->responsive_images_enabled() || $this->image_dimensions_enabled() || $this->delay_js_enabled() ) {
+			|| $this->avif_enabled() || $this->async_font_css_enabled() || $this->local_fonts_enabled() || $this->responsive_images_enabled() || $this->image_dimensions_enabled() || $this->delay_js_enabled() ) {
 			add_action( 'template_redirect', array( $this, 'start_purge_buffer' ), 1 );
 		}
 
@@ -1243,6 +1246,10 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( $this->preload_lcp_enabled() ) {
 			$html = $this->preload_lcp_image( $html );
 		}
+		// Before the pass below: a font list that is now local has no link left to make non-blocking.
+		if ( $this->local_fonts_enabled() ) {
+			$html = FW_AO_Fonts::filter( $html, $this->local_fonts_dir(), $this->cache_url() . '/fonts' );
+		}
 		if ( $this->async_font_css_enabled() ) {
 			$html = $this->async_font_css( $html );
 		}
@@ -1745,6 +1752,40 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			return;
 		}
 		echo '<style id="fw-ao-lazy-render">' . $selector . '{content-visibility:auto;contain-intrinsic-size:auto ' . $size . 'px}@media print{' . $selector . '{content-visibility:visible}}</style>' . "\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+	}
+
+	/** Is "Host web fonts on this site" on, and is this a request it should touch? */
+	private function local_fonts_enabled() {
+		if ( empty( $this->general_setting( 'local_fonts', false ) ) ) {
+			return false;
+		}
+		if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ) {
+			return false;
+		}
+		return ! $this->request_is_editor() && ! $this->request_is_excluded();
+	}
+
+	/** Where the local fonts are kept, or '' when uploads is unavailable. */
+	private function local_fonts_dir() {
+		$dir = $this->cache_dir();
+		return '' === $dir ? '' : $dir . '/fonts';
+	}
+
+	/**
+	 * Scheduled copy of one font list (the page view that asked for it could not make it).
+	 *
+	 * @internal
+	 * @param string $remote
+	 */
+	public function _fetch_local_fonts( $remote ) {
+		$dir = $this->local_fonts_dir();
+		if ( '' === $dir || empty( $this->general_setting( 'local_fonts', false ) ) ) {
+			return;
+		}
+		$url = FW_AO_Fonts::normalise_url( $remote );
+		if ( '' !== $url && ! is_file( $dir . '/' . FW_AO_Fonts::key( $url ) . '.css' ) ) {
+			FW_AO_Fonts::fetch( $url, $dir, $this->cache_url() . '/fonts' );
+		}
 	}
 
 	private function async_font_css_enabled() {
@@ -2714,6 +2755,8 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		check_admin_referer( self::NONCE_ACTION );
 
 		$this->purge_cache_files();
+		// Only the button does this: the automatic clears keep the fonts, which do not change with the site's code.
+		FW_AO_Fonts::clear( $this->local_fonts_dir() );
 		FW_AO_Edge_Cache::flag( 'optimizer cache cleared' );
 
 		wp_safe_redirect( add_query_arg( 'fw-ao-notice', 'cleared', self::get_page_url() ) );
