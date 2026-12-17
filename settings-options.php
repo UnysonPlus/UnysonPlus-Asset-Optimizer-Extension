@@ -657,7 +657,7 @@ $options = array(
 							'image_dimensions' => array(
 								'type'  => 'switch',
 								'label' => __( 'Reserve space for images without a size', 'fw' ),
-								'desc'  => __( 'An image written without its width and height takes up no room until its file arrives, and then pushes everything below it down the page. That jump is what PageSpeed reports as "Image elements do not have explicit width and height". With this on, each such image whose file is on this site is given its real proportions, so the browser keeps the right space free from the start. The proportions are added as a CSS <code>aspect-ratio</code> on the image itself, not as a height, so a picture can never be stretched by it. Images that already have a height, and images hosted on another site, are left as they are.', 'fw' ),
+								'desc'  => __( 'An image written without its width and height takes up no room until its file arrives, and then pushes everything below it down the page. That jump is what PageSpeed reports as "Image elements do not have explicit width and height". With this on, each such image whose file is on this site is given its real proportions, so the browser keeps the right space free from the start. The proportions are added as a CSS <code>aspect-ratio</code>, not as a height, so a picture can never be stretched by it, and only as a default: where your design crops a picture to a shape of its own, the design wins. Images that already have a height, and images hosted on another site, are left as they are.', 'fw' ),
 								'value' => true,
 							),
 						),

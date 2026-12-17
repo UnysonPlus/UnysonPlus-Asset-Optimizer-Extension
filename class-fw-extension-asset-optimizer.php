@@ -1274,11 +1274,18 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		}
 		// Give hand-written images the sizes WordPress already made. Before the AVIF pass,
 		// which copies the srcset into its own <source>.
-		if ( $this->responsive_images_enabled() ) {
-			$html = FW_AO_Srcset::filter_buffer( $html );
-		}
-		if ( $this->image_dimensions_enabled() ) {
-			$html = FW_AO_Srcset::filter_dimensions( $html );
+		// Both note an image's proportions for one shared rule; without a <head> to put it in, neither runs.
+		if ( $this->responsive_images_enabled() || $this->image_dimensions_enabled() ) {
+			$ruled = FW_AO_Srcset::add_ratio_rule( $html );
+			if ( false !== $ruled ) {
+				$html = $ruled;
+				if ( $this->responsive_images_enabled() ) {
+					$html = FW_AO_Srcset::filter_buffer( $html );
+				}
+				if ( $this->image_dimensions_enabled() ) {
+					$html = FW_AO_Srcset::filter_dimensions( $html );
+				}
+			}
 		}
 		// Last: wrap images in <picture> so an existing AVIF copy is offered first.
 		// Runs after the others so it sees the final set of <img> tags.
