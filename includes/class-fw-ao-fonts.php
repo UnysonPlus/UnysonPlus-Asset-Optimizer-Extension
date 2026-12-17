@@ -444,8 +444,11 @@ class FW_AO_Fonts {
 		if ( '' === $dir || ! is_dir( $dir ) ) {
 			return;
 		}
-		foreach ( (array) glob( $dir . '/*.{css,woff2,woff,ttf,otf,tmp}', GLOB_BRACE ) as $f ) {
-			@unlink( $f );
+		// One glob() per kind: GLOB_BRACE does not exist in PHP on some systems.
+		foreach ( array( 'css', 'woff2', 'woff', 'ttf', 'otf', 'tmp' ) as $ext ) {
+			foreach ( (array) glob( $dir . '/*.' . $ext ) as $f ) {
+				@unlink( $f );
+			}
 		}
 	}
 }

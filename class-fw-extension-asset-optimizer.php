@@ -919,13 +919,32 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		return $this->combined_paths()['url'];
 	}
 
+	/**
+	 * Every combined or trimmed CSS/JS file in a folder. One glob() per pattern: the GLOB_BRACE flag that
+	 * would do it in one call does not exist in PHP on some systems (musl, e.g. Alpine), where naming it is
+	 * a fatal error.
+	 *
+	 * @param string $dir
+	 * @return string[]
+	 */
+	private static function bundle_files( $dir ) {
+		$out = array();
+		foreach ( array( 'combined-*.css', 'combined-*.js', 'purged-*.css', 'purged-*.js' ) as $pattern ) {
+			$found = glob( $dir . '/' . $pattern );
+			if ( $found ) {
+				$out = array_merge( $out, $found );
+			}
+		}
+		return $out;
+	}
+
 	/** Deletes every combined CSS/JS file in the cache directory. */
 	private function purge_cache_files() {
 		$dir = $this->cache_dir();
 		if ( $dir === '' ) {
 			return;
 		}
-		$files = glob( $dir . '/{combined,purged}-*.{css,js}', GLOB_BRACE );
+		$files = self::bundle_files( $dir );
 		if ( $files ) {
 			foreach ( $files as $f ) {
 				@unlink( $f );
@@ -2708,7 +2727,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( $dir === '' ) {
 			return array( 'count' => 0, 'bytes' => 0 );
 		}
-		$files = glob( $dir . '/{combined,purged}-*.{css,js}', GLOB_BRACE );
+		$files = self::bundle_files( $dir );
 		$count = 0;
 		$bytes = 0;
 		if ( $files ) {
@@ -5497,7 +5516,7 @@ JS;
 	 * Everything here is regenerable, so evicting too much costs one rebuild.
 	 */
 	private function enforce_cache_cap( $dir, $keep ) {
-		$files = glob( $dir . '/{combined,purged}-*.{css,js}', GLOB_BRACE );
+		$files = self::bundle_files( $dir );
 		if ( ! $files ) {
 			return;
 		}
@@ -5537,7 +5556,7 @@ JS;
 	}
 
 	private function cleanup_old_files( $dir, $keep ) {
-		$files = glob( $dir . '/{combined,purged}-*.{css,js}', GLOB_BRACE );
+		$files = self::bundle_files( $dir );
 		if ( ! $files ) {
 			return;
 		}
