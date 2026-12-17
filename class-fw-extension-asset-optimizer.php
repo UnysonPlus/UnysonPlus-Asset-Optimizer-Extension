@@ -1632,7 +1632,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			}
 
 			/**
-			 * How many elements of <body> count as "the first screen".
+			 * How many elements, counted from <main>, are "the first screen".
 			 *
 			 * @param int $count
 			 */

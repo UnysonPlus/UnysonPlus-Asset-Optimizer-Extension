@@ -237,5 +237,14 @@ $out  = purge( $real );
 check( 'a realistic sheet keeps only the live rules',
 	$out, '.card{color:red}@media screen{.btn{x:1}}' );
 
+// The first-screen scan: the header must not use up the content's budget.
+$menu  = '<nav class="site-menu">' . str_repeat( '<a class="menu-link" href="#">x</a>', 50 ) . '</nav>';
+$above = FW_AO_Purger::collect_tokens_above_fold( '<html><body><header>' . $menu . '</header><main><div class="hero-a"></div><div class="late-b"></div></main></body></html>', 2 );
+check( 'above fold: a long menu does not hide the content', isset( $above['classes']['hero-a'] ), true );
+check( 'above fold: the header is still included', isset( $above['classes']['site-menu'] ), true );
+check( 'above fold: the budget still ends', isset( $above['classes']['late-b'] ), false );
+$above = FW_AO_Purger::collect_tokens_above_fold( '<html><body><div class="one-a"></div><div class="two-b"></div></body></html>', 2 );
+check( 'above fold: without <main> it counts from <body>', json_encode( array( isset( $above['classes']['one-a'] ), isset( $above['classes']['two-b'] ) ) ), '[true,false]' );
+
 echo PHP_EOL . "$pass passed, $fail failed" . PHP_EOL;
 exit( $fail ? 1 : 0 );

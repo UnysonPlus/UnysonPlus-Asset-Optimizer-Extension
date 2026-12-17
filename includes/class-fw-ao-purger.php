@@ -247,7 +247,12 @@ class FW_AO_Purger {
 	 *  - A page whose hero is late in the source (rendered into place by CSS grid
 	 *    or `order`) gets a critical set that misses it, and that part of the first
 	 *    screen paints unstyled for one frame.
-	 *  - A page with a large navigation spends much of the budget on the menu.
+	 *  - A page with a large navigation would spend the budget on the menu. So when
+	 *    the document has a <main>, N counts from there and everything before it
+	 *    (the header, always on the first screen) is included on top. Without that,
+	 *    a header of 224 elements used up the whole 200, the content got no rules
+	 *    at all, and the page was laid out again when the full sheet arrived: a
+	 *    layout shift of 1.0 on a measured page.
 	 *
 	 * Both err toward "too little critical CSS", which costs a flash; the opposite
 	 * error would cost the whole point of the feature. N is deliberately generous
@@ -259,7 +264,7 @@ class FW_AO_Purger {
 	 * head is full of inline script, which would pull in half the sheet.
 	 *
 	 * @param string $html         The rendered document.
-	 * @param int    $max_elements How many elements of <body> to consider.
+	 * @param int    $max_elements How many elements to consider, counted from <main> when there is one.
 	 * @return array{tags:array,classes:array,ids:array}
 	 */
 	public static function collect_tokens_above_fold( $html, $max_elements = 200 ) {
@@ -280,7 +285,11 @@ class FW_AO_Purger {
 		// Cut after the Nth opening tag. PREG_OFFSET_CAPTURE gives the byte offset
 		// so the slice lands on a tag boundary rather than mid-attribute.
 		$cut = 0;
-		if ( preg_match_all( '#<([a-zA-Z][a-zA-Z0-9-]*)#', $body, $m, PREG_OFFSET_CAPTURE ) ) {
+		$from = 0;
+		if ( preg_match( '#<main\b#i', $body, $mm, PREG_OFFSET_CAPTURE ) ) {
+			$from = (int) $mm[0][1];
+		}
+		if ( preg_match_all( '#<([a-zA-Z][a-zA-Z0-9-]*)#', $body, $m, PREG_OFFSET_CAPTURE, $from ) ) {
 			if ( count( $m[0] ) > $max_elements ) {
 				$cut = (int) $m[0][ $max_elements ][1];
 			}
