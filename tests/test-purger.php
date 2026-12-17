@@ -222,6 +222,10 @@ check( 'reads the class names a script can give to elements',
 	implode( ' ', $made ), 'is-on made-by-query one pill pill--hot sth-w two' );
 $with = $tokens;
 foreach ( $made as $c ) { $with['classes'][ $c ] = true; }
+$esc = FW_AO_Purger::collect_script_classes( 'var h = "<i class=\\"esc-one esc-two\\">";' );
+sort( $esc );
+check( 'reads a class attribute written with escaped quotes',
+	implode( ' ', $esc ), 'esc-one esc-two' );
 check( 'so a rule for a script-made class is kept',
 	FW_AO_Purger::purge( '.card .sth-w:not(.is-on){opacity:.6}', $with, $safelist ), '.card .sth-w:not(.is-on){opacity:.6}' );
 check( 'and is dropped without the script',

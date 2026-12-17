@@ -53,7 +53,7 @@ class FW_AO_Purger {
 	 * for the same page. It is part of the name of every trimmed file, so files
 	 * made by an older version stop being served after an update.
 	 */
-	const RULES_VERSION = 2;
+	const RULES_VERSION = 3;
 
 	/**
 	 * The default safelist: selectors kept even when nothing in the scanned DOM
@@ -219,7 +219,7 @@ class FW_AO_Purger {
 			}
 		}
 		// Markup built in a string: class="a b" inside quotes of the other kind.
-		if ( preg_match_all( '#class\s*=\s*\\?["\']([^"\'\\<>]{1,200})#', $js, $m ) ) {
+		if ( preg_match_all( '#class\s*=\s*\\\\?["\']([^"\'\\\\<>]{1,200})#', $js, $m ) ) {
 			foreach ( $m[1] as $run ) {
 				foreach ( preg_split( '#\s+#', trim( $run ) ) as $c ) {
 					if ( preg_match( '#^[A-Za-z_][\w-]{2,}$#', $c ) ) {
