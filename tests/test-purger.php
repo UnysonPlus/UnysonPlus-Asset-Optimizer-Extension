@@ -200,6 +200,33 @@ check( 'and a WP content class that IS on the page is kept by plain matching',
 check( 'still drops an ordinary dead rule with the real safelist',
 	purge_real( '.totally-unused-thing{color:red}' ), '' );
 
+// --- guards and nested pseudo-classes ----------------------------------------
+check( 'an :is()/:where() holding only a :not() asks for nothing',
+	purge( 'body:where(:not(.wp-admin)) .card{color:red}' ), 'body:where(:not(.wp-admin)) .card{color:red}' );
+check( 'and the rule behind such a guard is still judged by its own classes',
+	purge( 'body:where(:not(.wp-admin)) .nope{color:red}' ), '' );
+check( 'an :is() nested in :has() is not a requirement',
+	purge( 'body:has(.btn, .nope:is(.gone, .dead)) .card{color:red}' ), 'body:has(.btn, .nope:is(.gone, .dead)) .card{color:red}' );
+check( 'a rule behind a nested :has() is still judged by its own classes',
+	purge( 'body:has(.btn, .card:is(.page)) .nope{color:red}' ), '' );
+check( 'a nested :not() in :where() beside a real alternative',
+	purge( ':where(.card, .nope:not(:is(.gone *))) a{color:red}' ), ':where(.card, .nope:not(:is(.gone *))) a{color:red}' );
+check( 'a pseudo-element with an argument does not hide a missing class',
+	purge( '.nope::part(label){color:red}' ), '' );
+
+// --- classes a script file creates --------------------------------------------
+$js = "w.className = 'sth-w'; el.classList.add(\"is-on\"); box.innerHTML = '<span class=\"pill pill--hot\">x</span>'; q('.made-by-query'); x.className='one two';var id='a1b2c3d4e5f6';";
+$made = FW_AO_Purger::collect_script_classes( $js );
+sort( $made );
+check( 'reads the class names a script can give to elements',
+	implode( ' ', $made ), 'is-on made-by-query one pill pill--hot sth-w two' );
+$with = $tokens;
+foreach ( $made as $c ) { $with['classes'][ $c ] = true; }
+check( 'so a rule for a script-made class is kept',
+	FW_AO_Purger::purge( '.card .sth-w:not(.is-on){opacity:.6}', $with, $safelist ), '.card .sth-w:not(.is-on){opacity:.6}' );
+check( 'and is dropped without the script',
+	purge( '.card .sth-w{opacity:.6}' ), '' );
+
 // --- the property that matters most ---------------------------------------
 $real = '.card{color:red}.nope{color:blue}@media screen{.btn{x:1}.dead{y:2}}';
 $out  = purge( $real );

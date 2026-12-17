@@ -49,6 +49,13 @@ if ( ! class_exists( 'FW_AO_Purger' ) ) :
 class FW_AO_Purger {
 
 	/**
+	 * Raise this whenever a change makes the purger keep or drop different rules
+	 * for the same page. It is part of the name of every trimmed file, so files
+	 * made by an older version stop being served after an update.
+	 */
+	const RULES_VERSION = 2;
+
+	/**
 	 * The default safelist: selectors kept even when nothing in the scanned DOM
 	 * matches them.
 	 *
@@ -184,6 +191,44 @@ class FW_AO_Purger {
 		}
 
 		return array( 'tags' => $tags, 'classes' => $classes, 'ids' => $ids, 'fonts' => $fonts, 'attrs' => $attrs );
+	}
+
+	/**
+	 * Class names a script file may give to elements it creates after the page
+	 * has loaded (`el.className = 'word'`, `classList.add('is-on')`, a markup
+	 * string). They are in no HTML, so a rule for them - the element's own, or a
+	 * site owner's Custom CSS - would be dropped. Reads every quoted run of up to
+	 * eight names; over-inclusive on purpose, which can only keep a rule.
+	 *
+	 * @param string $js A script file's text.
+	 * @return string[] Names, unique.
+	 */
+	public static function collect_script_classes( $js ) {
+		$out = array();
+		if ( ! is_string( $js ) || '' === $js ) {
+			return $out;
+		}
+		if ( preg_match_all( '#["\'`]\.?([A-Za-z_][\w-]*(?:[ .][A-Za-z_][\w-]*){0,7})["\'`]#', $js, $m ) ) {
+			foreach ( $m[1] as $run ) {
+				foreach ( preg_split( '#[ .]#', $run ) as $c ) {
+					if ( strlen( $c ) < 3 || ( strlen( $c ) >= 10 && preg_match( '#^(?=.*\d)[0-9a-f]{10,64}$#', $c ) ) ) {
+						continue;
+					}
+					$out[ $c ] = true;
+				}
+			}
+		}
+		// Markup built in a string: class="a b" inside quotes of the other kind.
+		if ( preg_match_all( '#class\s*=\s*\\?["\']([^"\'\\<>]{1,200})#', $js, $m ) ) {
+			foreach ( $m[1] as $run ) {
+				foreach ( preg_split( '#\s+#', trim( $run ) ) as $c ) {
+					if ( preg_match( '#^[A-Za-z_][\w-]{2,}$#', $c ) ) {
+						$out[ $c ] = true;
+					}
+				}
+			}
+		}
+		return array_map( 'strval', array_keys( $out ) );
 	}
 
 	/**
@@ -594,10 +639,20 @@ class FW_AO_Purger {
 		// WITHOUT `.posts`, which is precisely where it applies. That turned every
 		// link on a gallery page the wrong colour, and no unit test caught it -
 		// only running the purge against a real page did.
-		$requires = self::strip_pseudo( $sel, array( 'not' ) );
+		//
+		// :has() comes out whole too. It is a relative match that is not modelled
+		// (see below), and an :is() inside it is not a requirement of the rule:
+		// `body:has(.a, .b:is(.c, .d)) .x` applies on a page with only `.a`.
+		$requires = self::strip_pseudo( $sel, array( 'not', 'has' ) );
 
 		if ( preg_match_all( '#(?<!\\\\):(?:is|where|matches|any)\(([^()]*)\)#i', $requires, $groups ) ) {
 			foreach ( $groups[1] as $inner ) {
+				// Nothing left inside: it held only a :not() or :has(), as in the
+				// `body:where(:not(.wp-admin))` guard. That asks for nothing, so it
+				// cannot be the reason to drop the rule.
+				if ( '' === trim( $inner ) ) {
+					continue;
+				}
 				$any = false;
 				foreach ( self::split_selectors( $inner ) as $alt ) {
 					if ( self::tokens_present( $alt, $tokens, $assume ) ) {
@@ -618,7 +673,10 @@ class FW_AO_Purger {
 		// The lookbehind matters: an ESCAPED colon is part of a class name, not a
 		// pseudo-class. Without it `.md\:flex` is read as class `.md` plus a
 		// pseudo `:flex`, and the rule is dropped even though the class exists.
-		$probe = preg_replace( '#(?<!\\\\):{1,2}[a-zA-Z-]+\([^()]*\)#', '', $sel );
+		// Functional ones are removed with their NESTED parentheses: a `[^()]*`
+		// pattern stops at the inner `(` of `:has(.a, .b:is(.c))` and what was
+		// left behind was then read as classes the page must have.
+		$probe = self::strip_pseudo( $sel, array() );
 		$probe = preg_replace( '#(?<!\\\\):{1,2}[a-zA-Z-]+#', '', $probe );
 
 		return self::tokens_present( $probe, $tokens, $assume );
@@ -734,11 +792,12 @@ class FW_AO_Purger {
 	 * `[^()]*` regex stops at the inner `(` and leaves a mangled tail behind.
 	 *
 	 * @param string   $sel
-	 * @param string[] $names Pseudo-class names to remove, e.g. array( 'not' ).
+	 * @param string[] $names Pseudo-class names to remove, e.g. array( 'not' ). Empty: all of them.
 	 * @return string
 	 */
 	private static function strip_pseudo( $sel, array $names ) {
-		$alt = implode( '|', array_map( 'preg_quote', $names ) );
+		// No names: every functional pseudo-class and pseudo-element.
+		$alt = $names ? implode( '|', array_map( 'preg_quote', $names ) ) : '[a-zA-Z-]+';
 		$out = '';
 		$len = strlen( $sel );
 		$i   = 0;

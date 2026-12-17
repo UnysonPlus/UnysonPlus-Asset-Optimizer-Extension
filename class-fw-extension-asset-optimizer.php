@@ -1989,6 +1989,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			if ( empty( $tokens['classes'] ) && empty( $tokens['ids'] ) ) {
 				return $html; // nothing learned - refuse to purge blind
 			}
+			$tokens = $this->add_script_classes( $tokens, $html );
 
 			// Cache key: the bundle + what the page contains + the safelist. Any
 			// of the three changing must produce a different file.
@@ -1999,6 +2000,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 			// was purged again, for seconds, on every request.
 			$safelist = $this->get_purge_safelist();
 			$key      = substr( md5(
+				FW_AO_Purger::RULES_VERSION . '|' .
 				$this->file_key( $path ) . '|' .
 				$this->tokens_key( $tokens ) . '|' .
 				md5( implode( '|', $safelist ) )
@@ -2082,13 +2084,51 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	 * @param string $html
 	 * @return string
 	 */
+	/**
+	 * Add the class names the page's own script files can create to the page's
+	 * tokens, so rules for elements a script builds after load are kept.
+	 *
+	 * Only local files the page loads with a src (inline scripts are already
+	 * read with the HTML). Each file is read once and remembered for a week
+	 * under its path, time and size.
+	 *
+	 * @param array  $tokens From FW_AO_Purger::collect_tokens().
+	 * @param string $html
+	 * @return array
+	 */
+	private function add_script_classes( array $tokens, $html ) {
+		if ( ! preg_match_all( '#<script\b[^>]*\ssrc=([\'"])([^\'"]+)\1#i', $html, $m ) ) {
+			return $tokens;
+		}
+		foreach ( array_unique( $m[2] ) as $src ) {
+			$path = $this->url_to_path( html_entity_decode( strtok( $src, '?#' ), ENT_QUOTES ) );
+			if ( ! $path || ! is_readable( $path ) ) {
+				continue; // another site's script: not ours to read
+			}
+			$size = (int) @filesize( $path );
+			if ( $size <= 0 || $size > 3 * MB_IN_BYTES ) {
+				continue;
+			}
+			$tkey  = 'fw_ao_js_' . md5( $path . '|' . @filemtime( $path ) . '|' . $size . '|' . FW_AO_Purger::RULES_VERSION );
+			$names = get_transient( $tkey );
+			if ( ! is_array( $names ) ) {
+				$names = FW_AO_Purger::collect_script_classes( (string) @file_get_contents( $path ) );
+				set_transient( $tkey, $names, WEEK_IN_SECONDS );
+			}
+			foreach ( $names as $c ) {
+				$tokens['classes'][ $c ] = true;
+			}
+		}
+		return $tokens;
+	}
+
 	private function purge_inline_bundle( $html ) {
 		$id = self::COMBINED_CSS_HANDLE . '-inline-css';
 		if ( ! preg_match( '#(<style[^>]*\bid=([\'"])' . preg_quote( $id, '#' ) . '\2[^>]*>)(.*?)(</style>)#is', $html, $m ) ) {
 			return $html;
 		}
 
-		$tokens = FW_AO_Purger::collect_tokens( $html );
+		$tokens = $this->add_script_classes( FW_AO_Purger::collect_tokens( $html ), $html );
 		if ( empty( $tokens['classes'] ) && empty( $tokens['ids'] ) ) {
 			return $html;
 		}
