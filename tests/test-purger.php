@@ -94,9 +94,18 @@ check( 'drops an @media left empty',
 	purge( '@media (min-width:0){.nope{color:red}}' ), '' );
 check( 'keeps @font-face verbatim',
 	purge( '@font-face{font-family:"X";src:url(x.woff2)}' ), '@font-face{font-family:"X";src:url(x.woff2)}' );
-check( 'never prunes @keyframes (JS can start an animation)',
+// Keyframes are kept when something can start them, and dropped when nothing names them
+// (see prune_keyframes(): an icon font's unused animation set was 21 KB of a purged sheet).
+check( 'keeps @keyframes a surviving rule names',
+	purge( '.card{animation:spin 1s linear}@keyframes spin{from{transform:none}to{transform:rotate(1turn)}}' ),
+	'.card{animation:spin 1s linear}@keyframes spin{from{transform:none}to{transform:rotate(1turn)}}' );
+check( 'drops @keyframes nothing names',
 	purge( '@keyframes spin{from{transform:none}to{transform:rotate(1turn)}}' ),
-	'@keyframes spin{from{transform:none}to{transform:rotate(1turn)}}' );
+	'' );
+$with_inline = FW_AO_Purger::collect_tokens( '<html><body><p style="animation: 2s ease-in spin infinite">x</p><style>.z{animation-name:pulse}</style></body></html>' );
+check( 'keeps @keyframes a style attribute of the page starts',
+	FW_AO_Purger::purge( '@keyframes spin{to{transform:rotate(1turn)}}@keyframes pulse{to{opacity:0}}@keyframes gone{to{opacity:1}}', $with_inline, array() ),
+	'@keyframes spin{to{transform:rotate(1turn)}}@keyframes pulse{to{opacity:0}}' );
 check( 'keeps @supports with a live rule',
 	purge( '@supports (display:grid){.card{display:grid}}' ), '@supports (display:grid){.card{display:grid}}' );
 check( 'keeps @import statements',
@@ -180,8 +189,8 @@ check( 'keeps an accordion open-state rule',
 	purge_real( '.accordion-item.is-open .accordion-content{display:block}' ),
 	'.accordion-item.is-open .accordion-content{display:block}' );
 check( 'keeps the @keyframes an effect animates with',
-	purge_real( '@keyframes fadeInUp{from{opacity:0}to{opacity:1}}' ),
-	'@keyframes fadeInUp{from{opacity:0}to{opacity:1}}' );
+	purge_real( '.animate__fadeInUp{animation-name:fadeInUp}@keyframes fadeInUp{from{opacity:0}to{opacity:1}}' ),
+	'.animate__fadeInUp{animation-name:fadeInUp}@keyframes fadeInUp{from{opacity:0}to{opacity:1}}' );
 check( 'the state safelist does NOT cover WordPress static content classes',
 	purge_real( '.has-vivid-red-background{background:red}' ), '' );
 check( 'nor .is-layout-* (static, not JS state)',

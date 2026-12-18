@@ -53,7 +53,7 @@ class FW_AO_Purger {
 	 * for the same page. It is part of the name of every trimmed file, so files
 	 * made by an older version stop being served after an update.
 	 */
-	const RULES_VERSION = 3;
+	const RULES_VERSION = 4;
 
 	/**
 	 * The default safelist: selectors kept even when nothing in the scanned DOM
@@ -182,6 +182,18 @@ class FW_AO_Purger {
 			}
 		}
 
+		// Animations the page's own markup starts (a style attribute, a <style> block), so
+		// prune_keyframes() keeps their @keyframes even when no rule left in the sheet names them.
+		$animations = array();
+		if ( preg_match_all( '#animation(?:-name)?\s*:\s*([^;}"<>]{1,300})#i', $html, $m ) ) {
+			foreach ( $m[1] as $list ) {
+				$list = trim( html_entity_decode( $list, ENT_QUOTES ) );
+				if ( '' !== $list ) {
+					$animations[ $list ] = true;
+				}
+			}
+		}
+
 		// `data-icon` is how exported icon fonts attach themselves to any element
 		// (`[data-icon]:before{font-family:..}`). It is written in the markup, not
 		// set by scripts, so its absence from the whole page can be trusted.
@@ -190,7 +202,7 @@ class FW_AO_Purger {
 			$attrs['data-icon'] = true;
 		}
 
-		return array( 'tags' => $tags, 'classes' => $classes, 'ids' => $ids, 'fonts' => $fonts, 'attrs' => $attrs );
+		return array( 'tags' => $tags, 'classes' => $classes, 'ids' => $ids, 'fonts' => $fonts, 'attrs' => $attrs, 'animations' => $animations );
 	}
 
 	/**
@@ -380,6 +392,8 @@ class FW_AO_Purger {
 	 *   - the name appears anywhere in the document's own tokens - a class, id or tag.
 	 *     `fa-beat` as a keyframes name is kept the moment a `.fa-beat` element exists,
 	 *     which is exactly how an element gets animated by script;
+	 *   - the page's own markup names it in an `animation` or `animation-name` value
+	 *     (a style attribute or a <style> block);
 	 *   - the safelist matches it, the same escape hatch selectors have.
 	 *
 	 * What is left is a name that appears in neither the stylesheet nor the document.
@@ -443,6 +457,11 @@ class FW_AO_Purger {
 			if ( ! empty( $tokens[ $bucket ] ) && is_array( $tokens[ $bucket ] ) ) {
 				$present += $tokens[ $bucket ];
 			}
+		}
+
+		// What the page's markup animates with, searched like the stylesheet is.
+		if ( ! empty( $tokens['animations'] ) && is_array( $tokens['animations'] ) ) {
+			$rest .= ' ' . implode( ' ', array_keys( $tokens['animations'] ) );
 		}
 
 		$drop = array();

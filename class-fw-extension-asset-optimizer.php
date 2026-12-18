@@ -1551,7 +1551,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	 */
 	private function tokens_key( array $tokens ) {
 		$parts = array();
-		foreach ( array( 'classes', 'ids', 'fonts', 'attrs' ) as $bucket ) {
+		foreach ( array( 'classes', 'ids', 'fonts', 'attrs', 'animations' ) as $bucket ) {
 			if ( ! isset( $tokens[ $bucket ] ) ) {
 				continue;
 			}
