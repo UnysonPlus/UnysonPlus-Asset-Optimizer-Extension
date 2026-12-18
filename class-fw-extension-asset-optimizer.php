@@ -1269,6 +1269,10 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		if ( $this->local_fonts_enabled() ) {
 			$html = FW_AO_Fonts::filter( $html, $this->local_fonts_dir(), $this->cache_url() . '/fonts' );
 		}
+		// The fonts the combined stylesheet used to embed are files now: ask for the ones in use early.
+		if ( apply_filters( 'fw_ao_unembed_fonts', true ) && ! is_admin() && ! $this->request_is_editor() && ! $this->request_is_excluded() ) {
+			$html = FW_AO_Fonts::preload_embedded( $html, $this->cache_dir(), $this->cache_url() );
+		}
 		if ( $this->async_font_css_enabled() ) {
 			$html = $this->async_font_css( $html );
 		}
@@ -5298,7 +5302,7 @@ JS;
 		// forces a one-time regeneration.
 		// min3: url() rebasing became root-relative for this site's own files (see
 		// resolve_relative_url()), so files written with an http:// base are rebuilt.
-		$signature = array( 'fmt:min3' );
+		$signature = array( 'fmt:min4' );
 		foreach ( $items as $item ) {
 			$signature[] = $item['handle'] . '|' . $item['path'] . '|' . filemtime( $item['path'] );
 		}
@@ -5381,6 +5385,12 @@ JS;
 		// 1.5 MB bundle, one per URL.
 		if ( ! empty( $this->general_setting( 'font_display_swap', false ) ) ) {
 			$output = self::add_font_display( $output );
+		}
+
+		// A font embedded in a stylesheet holds up the first paint of every page: give it a file of its own.
+		/** @param bool $move Whether embedded fonts are moved out of the combined stylesheet. */
+		if ( apply_filters( 'fw_ao_unembed_fonts', true ) ) {
+			$output = FW_AO_Fonts::unembed( $output, $this->local_fonts_dir(), $this->cache_url() . '/fonts' );
 		}
 
 		$hash     = substr( md5( $output ), 0, 12 );

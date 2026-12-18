@@ -116,5 +116,41 @@ check( 'the Latin file is preloaded, not a numbered piece', count( $pre ) . '|' 
 check( 'a stored list says how it was made', FW_AO_Fonts::marker(), '/*fw-ao-fonts ' . FW_AO_Fonts::FORMAT . ' latin,latin-ext*/' );
 check( 'and is still read with that line in front', count( FW_AO_Fonts::parse_css( FW_AO_Fonts::marker() . $big_local ) ) . '|' . FW_AO_Fonts::parse_css( FW_AO_Fonts::marker() . FW_AO_Fonts::trim_css( $big, array( 'latin' ) ) )[0]['subset'], '5|latin' );
 
+// --- fonts embedded in a stylesheet -------------------------------------------
+$edir = sys_get_temp_dir() . '/fw-ao-emb-' . getmypid();
+$font = 'wOF2' . str_repeat( "\x01\x02\x03\xfe", 2000 );
+$old  = 'wOFF' . str_repeat( "\x05\x06", 4000 );
+$tiny = 'wOF2' . str_repeat( 'a', 100 );
+$emb  = '.a{color:red}@font-face{font-family:\'Wide Face\';font-weight:600 900;font-stretch:70% 120%;font-display:swap;src:url(data:font/woff2;base64,' . base64_encode( $font ) . ') format("woff2")}'
+	. '@font-face{font-family:"Slant";font-style:italic;src:url("data:font/woff2;charset=utf-8;base64,' . base64_encode( $font . 'i' ) . '") format("woff2")}'
+	. '@font-face{font-family:Unused;src:url(data:application/font-woff;base64,' . base64_encode( $old ) . ') format("woff")}'
+	. '@font-face{font-family:Tiny;src:url(data:font/woff2;base64,' . base64_encode( $tiny ) . ')}'
+	. '@font-face{font-family:Odd;src:url(data:font/ttf;base64,' . base64_encode( str_repeat( 'x', 9000 ) ) . ')}'
+	. '.b{background:url(data:image/png;base64,' . base64_encode( str_repeat( 'p', 9000 ) ) . ')}h1{font-family:"Wide Face",sans-serif}em{font-family:Slant}';
+$un   = FW_AO_Fonts::unembed( $emb, $edir, 'https://site.test/c/fonts' );
+$name = 'emb-' . substr( md5( $font ), 0, 16 ) . '.woff2';
+check( 'an embedded font becomes a file with the same bytes', (string) @file_get_contents( $edir . '/' . $name ), $font );
+check( 'its rule points at the file and keeps every other descriptor', false !== strpos( $un, "@font-face{font-family:'Wide Face';font-weight:600 900;font-stretch:70% 120%;font-display:swap;src:url(https://site.test/c/fonts/$name) format(\"woff2\")}" ), true );
+check( 'a quoted address with a charset is read too', substr_count( $un, '/emb-' ), 3 );
+check( 'an older web font keeps its own ending', is_file( $edir . '/emb-' . substr( md5( $old ), 0, 16 ) . '.woff' ), true );
+check( 'a small font, another format and a picture stay embedded', substr_count( $un, 'base64,' ), 3 );
+check( 'the rest of the stylesheet is untouched', array( 0 === strpos( $un, '.a{color:red}@font-face' ), substr( $un, -64 ) === substr( $emb, -64 ) ), array( true, true ) );
+check( 'a second run changes nothing and writes nothing new', array( FW_AO_Fonts::unembed( $un, $edir, 'https://site.test/c/fonts' ), count( glob( $edir . '/*' ) ) ), array( $un, 3 ) );
+check( 'without a folder the stylesheet is returned as it was', FW_AO_Fonts::unembed( $emb, '', '' ), $emb );
+check( 'only upright faces the page names are preloaded', FW_AO_Fonts::embedded_preloads( $un, 2 ), array( "https://site.test/c/fonts/$name" ) );
+check( 'none when the limit is used up', FW_AO_Fonts::embedded_preloads( $un, 0 ), array() );
+file_put_contents( $edir . '/purged-abc123.css', $un );
+@mkdir( $edir . '/fonts' );
+copy( $edir . '/' . $name, $edir . '/fonts/' . $name );
+$page = '<html><head><meta charset="utf-8"><link rel="stylesheet" href="https://site.test/c/purged-abc123.css?ver=1" media="all"></head><body><h1>Hi</h1></body></html>';
+$got  = FW_AO_Fonts::preload_embedded( $page, $edir, 'https://site.test/c' );
+check( 'the page preloads it before its stylesheet', (bool) preg_match( '#<head><meta charset="utf-8"><link rel="preload" as="font" type="font/woff2" href="https://site\.test/c/fonts/' . preg_quote( $name, '#' ) . '" crossorigin>\s*<link rel="stylesheet"#', $got ), true );
+check( 'and only once', FW_AO_Fonts::preload_embedded( $got, $edir, 'https://site.test/c' ), $got );
+$full = str_replace( '<meta charset="utf-8">', '<meta charset="utf-8"><link rel="preload" as="font" href="/a.woff2" crossorigin><link rel="preload" as="font" href="/b.woff2" crossorigin>', $page );
+check( 'not when the page already preloads its two fonts', FW_AO_Fonts::preload_embedded( $full, $edir, 'https://site.test/c' ), $full );
+foreach ( array_merge( glob( $edir . '/fonts/*' ), glob( $edir . '/*.*' ) ) as $f ) { @unlink( $f ); }
+@rmdir( $edir . '/fonts' );
+@rmdir( $edir );
+
 echo "\n$pass passed, $fail failed\n";
 exit( $fail ? 1 : 0 );

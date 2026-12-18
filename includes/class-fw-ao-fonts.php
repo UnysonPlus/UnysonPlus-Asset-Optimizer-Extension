@@ -42,6 +42,7 @@ class FW_AO_Fonts {
 	const REFRESH_AGE = 7776000; // 90 days
 	/** Raised when the stored copy changes shape, so older copies are made again. */
 	const FORMAT      = 2;
+	const EMBED_MIN   = 4096;    // a smaller embedded font stays in the stylesheet
 	/** Sent to the service so it answers with woff2 files split by script, as it does for a current browser. */
 	const USER_AGENT  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -345,6 +346,137 @@ class FW_AO_Fonts {
 	}
 
 	/**
+	 * Move the fonts a stylesheet embeds (`url(data:font/woff2;base64,...)`) into files of their own.
+	 *
+	 * An embedded font is part of a stylesheet the page cannot draw without, so the whole font is downloaded
+	 * before the first paint, on every page, used there or not. As a file it is fetched beside the stylesheet,
+	 * only when the page uses it, and is cached once for every page. Nothing else in the rule changes.
+	 *
+	 * @param string $css
+	 * @param string $dir Local font folder (absolute path, no trailing slash).
+	 * @param string $url Its public address (no trailing slash).
+	 * @return string
+	 */
+	public static function unembed( $css, $dir, $url ) {
+		$css = (string) $css;
+		if ( '' === $dir || '' === $url || false === stripos( $css, ';base64,' ) || false === stripos( $css, '@font-face' ) ) {
+			return $css;
+		}
+		/** @param int $min The smallest embedded font, in bytes, that is moved to a file. */
+		$min = max( 0, (int) ( function_exists( 'apply_filters' ) ? apply_filters( 'fw_ao_unembed_fonts_min', self::EMBED_MIN ) : self::EMBED_MIN ) );
+		$out = preg_replace_callback( '#@font-face\s*\{[^{}]*+\}#i', function ( $rule ) use ( $dir, $url, $min ) {
+			if ( false === stripos( $rule[0], ';base64,' ) ) {
+				return $rule[0];
+			}
+			$done = preg_replace_callback( '#url\(\s*([\'"]?)data:[a-z0-9/.+-]*+(?:;[a-z0-9=-]++)*?;base64,([A-Za-z0-9+/=]++)\1\s*\)#i', function ( $m ) use ( $dir, $url, $min ) {
+				$bin = base64_decode( $m[2], true );
+				if ( false === $bin || strlen( $bin ) < $min || strlen( $bin ) > self::MAX_BYTES ) {
+					return $m[0];
+				}
+				$magic = substr( $bin, 0, 4 );
+				$ext   = 'wOF2' === $magic ? 'woff2' : ( 'wOFF' === $magic ? 'woff' : '' );
+				if ( '' === $ext ) {
+					return $m[0]; // not a web font this can name
+				}
+				$name = 'emb-' . substr( md5( $bin ), 0, 16 ) . '.' . $ext;
+				$file = $dir . '/' . $name;
+				if ( ! is_file( $file ) || filesize( $file ) !== strlen( $bin ) ) {
+					if ( ! is_dir( $dir ) && ! ( function_exists( 'wp_mkdir_p' ) ? wp_mkdir_p( $dir ) : @mkdir( $dir, 0755, true ) ) ) {
+						return $m[0];
+					}
+					$tmp = $file . '.' . substr( md5( uniqid( '', true ) ), 0, 8 ) . '.tmp';
+					if ( strlen( $bin ) !== @file_put_contents( $tmp, $bin ) || ! @rename( $tmp, $file ) ) {
+						@unlink( $tmp );
+						if ( ! is_file( $file ) ) {
+							return $m[0];
+						}
+					}
+				}
+				return 'url(' . $url . '/' . $name . ')';
+			}, $rule[0] );
+			return null === $done ? $rule[0] : $done;
+		}, $css );
+		return null === $out ? $css : $out;
+	}
+
+	/**
+	 * The fonts moved out of a stylesheet that are worth asking for early: upright faces whose family the
+	 * stylesheet or the page still names, in the order the stylesheet lists them.
+	 *
+	 * @param string $css  Stylesheets of the page (with the page's own markup, when it has style blocks).
+	 * @param int    $max
+	 * @return string[] Addresses.
+	 */
+	public static function embedded_preloads( $css, $max ) {
+		$css = (string) $css;
+		if ( $max < 1 || false === strpos( $css, '/emb-' ) ) {
+			return array();
+		}
+		$pattern = '#@font-face\s*\{[^{}]*+\}#i';
+		$rest    = strtolower( (string) preg_replace( $pattern, '', $css ) );
+		$out     = array();
+		if ( ! preg_match_all( $pattern, $css, $rules ) ) {
+			return $out;
+		}
+		foreach ( $rules[0] as $rule ) {
+			if ( count( $out ) >= $max ) {
+				break;
+			}
+			if ( ! preg_match( '#url\(\s*[\'"]?([^\'")]+/emb-[a-f0-9]{16}\.woff2)[\'"]?\s*\)#i', $rule, $u ) || in_array( $u[1], $out, true ) ) {
+				continue;
+			}
+			if ( preg_match( '#font-style\s*:\s*(italic|oblique)#i', $rule ) || ! preg_match( '#font-family\s*:\s*([^;}]+)#i', $rule, $fm ) ) {
+				continue;
+			}
+			$family = strtolower( trim( $fm[1], " \t\n\r'\"" ) );
+			if ( '' !== $family && false !== strpos( $rest, $family ) ) {
+				$out[] = $u[1];
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Preload the fonts that were moved out of the page's stylesheets, within the limit the local fonts share.
+	 *
+	 * @param string $html
+	 * @param string $cache_dir The optimizer's cache folder (absolute path, no trailing slash).
+	 * @param string $cache_url Its public address (no trailing slash).
+	 * @return string
+	 */
+	public static function preload_embedded( $html, $cache_dir, $cache_url ) {
+		if ( '' === $cache_dir || ! glob( $cache_dir . '/fonts/emb-*.woff2' ) ) {
+			return $html;
+		}
+		$max  = max( 0, (int) apply_filters( 'fw_ao_local_fonts_preload_max', 2 ) );
+		$have = preg_match_all( '#<link\b(?=[^>]*\brel=([\'"])preload\1)(?=[^>]*\bas=([\'"])font\2)[^>]*>#i', $html, $already );
+		$max -= (int) $have;
+		if ( $max < 1 ) {
+			return $html;
+		}
+		$css = '';
+		if ( preg_match_all( '#<link\b[^>]*\bhref=([\'"])([^\'"]*/((?:combined|purged)-[a-f0-9]+\.css))(?:\?[^\'"]*)?\1[^>]*>#i', $html, $links ) ) {
+			foreach ( array_unique( $links[3] ) as $name ) {
+				$css .= (string) @file_get_contents( $cache_dir . '/' . $name );
+			}
+		}
+		if ( false !== strpos( $html, '/emb-' ) || '' !== $css ) {
+			$css .= $html; // style blocks of the page, and the names its markup uses
+		}
+		$tags = '';
+		foreach ( self::embedded_preloads( $css, $max ) as $p ) {
+			if ( false === strpos( $html, 'href="' . esc_url( $p ) . '"' ) ) {
+				$tags .= '<link rel="preload" as="font" type="font/woff2" href="' . esc_url( $p ) . '" crossorigin>' . "\n";
+			}
+		}
+		if ( '' === $tags ) {
+			return $html;
+		}
+		$out = preg_replace( '#(<head\b[^>]*>.*?)(<link\b[^>]*\brel=([\'"])stylesheet\3|<style\b)#is', '$1' . str_replace( '$', '\$', $tags ) . '$2', $html, 1 );
+		return null === $out ? $html : $out;
+	}
+
+	/**
 	 * Replace the page's links to a font service with the local copy.
 	 *
 	 * @param string $html
@@ -583,7 +715,8 @@ class FW_AO_Fonts {
 		}
 		foreach ( array( 'woff2', 'woff', 'ttf', 'otf' ) as $ext ) {
 			foreach ( (array) glob( $dir . '/*.' . $ext ) as $f ) {
-				if ( false === strpos( $used, '/' . basename( $f ) . ')' ) && @filemtime( $f ) < time() - HOUR_IN_SECONDS ) {
+				// A font moved out of a stylesheet (emb-...) is named by that stylesheet, not by a list here: it stays.
+				if ( 0 !== strpos( basename( $f ), 'emb-' ) && false === strpos( $used, '/' . basename( $f ) . ')' ) && @filemtime( $f ) < time() - HOUR_IN_SECONDS ) {
 					@unlink( $f );
 				}
 			}
