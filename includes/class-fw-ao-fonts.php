@@ -24,7 +24,10 @@
  *               for a download from another server.
  *  - fetch()    downloads the service's stylesheet and every font file it names,
  *               rewrites the addresses and stores the result. The stylesheet is
- *               written last, so a half-finished copy is never served.
+ *               written last, so a half-finished copy is never served. Fonts for
+ *               alphabets the site does not use are left out first (trim_css()):
+ *               a face drawn for Japanese comes as over a hundred files, and a
+ *               site written in English needs one or two of them.
  *
  * Only stylesheet links are handled. A font service named by an @import inside
  * a CSS file, or loaded by a script, is left alone.
@@ -37,6 +40,8 @@ class FW_AO_Fonts {
 	const MAX_BYTES   = 3145728; // one font file
 	const INLINE_MAX  = 12288;   // a longer list of fonts is linked as a file
 	const REFRESH_AGE = 7776000; // 90 days
+	/** Raised when the stored copy changes shape, so older copies are made again. */
+	const FORMAT      = 2;
 	/** Sent to the service so it answers with woff2 files split by script, as it does for a current browser. */
 	const USER_AGENT  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -96,6 +101,7 @@ class FW_AO_Fonts {
 				'family' => $get( 'font-family' ),
 				'style'  => strtolower( $get( 'font-style' ) ) ?: 'normal',
 				'weight' => $get( 'font-weight' ) ?: '400',
+				'range'  => $get( 'unicode-range' ),
 				'urls'   => $urls,
 				'rule'   => $r[0],
 			);
@@ -173,8 +179,126 @@ class FW_AO_Fonts {
 		$map  = array(
 			'ru' => 'cyrillic', 'uk' => 'cyrillic', 'bg' => 'cyrillic', 'sr' => 'cyrillic', 'mk' => 'cyrillic', 'be' => 'cyrillic', 'kk' => 'cyrillic',
 			'el' => 'greek', 'vi' => 'vietnamese', 'he' => 'hebrew', 'ar' => 'arabic', 'fa' => 'arabic', 'th' => 'thai',
+			'hi' => 'devanagari', 'mr' => 'devanagari', 'ne' => 'devanagari', 'bn' => 'bengali', 'ta' => 'tamil', 'ka' => 'georgian', 'hy' => 'armenian', 'km' => 'khmer',
 		);
 		return isset( $map[ $lang ] ) ? $map[ $lang ] : 'latin';
+	}
+
+	/** One letter of each script, to tell what an unnamed rule's unicode-range is for. */
+	private static function sample( $subset ) {
+		$map = array(
+			'latin' => 0x41, 'latin-ext' => 0x0159, 'cyrillic' => 0x0430, 'cyrillic-ext' => 0x0491, 'greek' => 0x03B1, 'greek-ext' => 0x1F00,
+			'vietnamese' => 0x1EA1, 'hebrew' => 0x05D0, 'arabic' => 0x0627, 'thai' => 0x0E01, 'devanagari' => 0x0915, 'bengali' => 0x0995,
+			'tamil' => 0x0B95, 'georgian' => 0x10D0, 'armenian' => 0x0561, 'khmer' => 0x1780,
+		);
+		return isset( $map[ $subset ] ) ? $map[ $subset ] : 0;
+	}
+
+	/** Does a unicode-range value ("U+0000-00FF, U+0131, U+4??") hold this character? */
+	public static function range_has( $range, $cp ) {
+		foreach ( explode( ',', (string) $range ) as $part ) {
+			if ( ! preg_match( '#^\s*U\+([0-9a-f?]{1,6})(?:-([0-9a-f]{1,6}))?\s*$#i', $part, $m ) ) {
+				continue;
+			}
+			$lo = hexdec( str_replace( '?', '0', $m[1] ) );
+			$hi = isset( $m[2] ) && '' !== $m[2] ? hexdec( $m[2] ) : hexdec( str_replace( '?', 'F', $m[1] ) );
+			if ( $cp >= $lo && $cp <= $hi ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * The alphabets whose fonts are kept: Latin, and the script of the site's language.
+	 *
+	 * A site in Chinese, Japanese or Korean keeps everything, since those fonts come cut into numbered pieces.
+	 *
+	 * @return string[] Subset names, or array( '*' ) for every font the service lists.
+	 */
+	public static function keep_subsets() {
+		$locale = function_exists( 'get_locale' ) ? (string) get_locale() : 'en_US';
+		$lang   = strtolower( substr( $locale, 0, 2 ) );
+		if ( in_array( $lang, array( 'ja', 'zh', 'ko' ), true ) ) {
+			$keep = array( '*' );
+		} else {
+			$keep = array( 'latin', 'latin-ext' );
+			$own  = self::subset_for_locale( $locale );
+			if ( 'latin' !== $own ) {
+				$keep[] = $own;
+				$keep[] = $own . '-ext';
+			}
+		}
+		/**
+		 * @param string[] $keep Subset names as the font service writes them ("latin", "latin-ext", "cyrillic",
+		 *                       "greek", "vietnamese", ...). Return array( '*' ) to keep every font.
+		 */
+		$keep = array_values( array_unique( array_filter( array_map( 'strtolower', array_map( 'strval', (array) apply_filters( 'fw_ao_local_fonts_keep_subsets', $keep ) ) ) ) ) );
+		return $keep ? $keep : array( '*' );
+	}
+
+	/** The families (lower case) that have at least one rule the service names. */
+	private static function named_families( $css ) {
+		$out = array();
+		foreach ( self::parse_css( $css ) as $f ) {
+			if ( '' !== $f['subset'] ) {
+				$out[ strtolower( $f['family'] ) ] = true;
+			}
+		}
+		return $out;
+	}
+
+	/** Written at the top of a stored font list: how it was made. A copy made another way is made again. */
+	public static function marker() {
+		return '/*fw-ao-fonts ' . self::FORMAT . ' ' . implode( ',', self::keep_subsets() ) . '*/';
+	}
+
+	/**
+	 * Leave out the @font-face rules for alphabets that are not kept.
+	 *
+	 * A rule the service names (the comment above it) is judged by that name. A rule with no name but a
+	 * unicode-range is one numbered piece of a large script (Japanese, Chinese, Korean) when its family also has
+	 * named rules, and goes; in a family with no named rules it stays when it holds a letter of a kept alphabet.
+	 * A rule with neither always stays, and when nothing at all would be left (a font drawn for one script
+	 * only) the list is returned whole.
+	 *
+	 * @param string   $css  A font service's stylesheet.
+	 * @param string[] $keep See keep_subsets().
+	 * @return string
+	 */
+	public static function trim_css( $css, array $keep ) {
+		if ( in_array( '*', $keep, true ) ) {
+			return (string) $css;
+		}
+		$kept  = 0;
+		$named = self::named_families( $css );
+		$out   = preg_replace_callback( '#(?:/\*\s*([a-z0-9\[\]_-]+)\s*\*/\s*)?@font-face\s*\{([^{}]*)\}\s*#i', function ( $m ) use ( $keep, &$kept, $named ) {
+			$name = strtolower( $m[1] );
+			if ( '' !== $name ) {
+				$stay = in_array( $name, $keep, true );
+			} elseif ( preg_match( '#unicode-range\s*:\s*([^;}]+)#i', $m[2], $r ) ) {
+				$stay = false;
+				$fam  = preg_match( '#font-family\s*:\s*([^;}]+)#i', $m[2], $f ) ? strtolower( trim( $f[1], " \t\r\n'\"" ) ) : '';
+				if ( isset( $named[ $fam ] ) ) {
+					return '';
+				}
+				foreach ( $keep as $k ) {
+					$cp = self::sample( $k );
+					if ( $cp && self::range_has( $r[1], $cp ) ) {
+						$stay = true;
+						break;
+					}
+				}
+			} else {
+				$stay = true;
+			}
+			if ( $stay ) {
+				$kept++;
+				return $m[0];
+			}
+			return '';
+		}, (string) $css );
+		return ( null === $out || 0 === $kept ) ? (string) $css : $out;
 	}
 
 	/**
@@ -187,14 +311,19 @@ class FW_AO_Fonts {
 	 * @return string[] Addresses.
 	 */
 	public static function pick_preloads( $css, $subset, $max ) {
-		$best = array();
+		$best  = array();
+		$named = self::named_families( $css );
 		foreach ( self::parse_css( $css ) as $f ) {
 			if ( 'normal' !== $f['style'] || empty( $f['urls'] ) || '' === $f['family'] ) {
 				continue;
 			}
-			// A stylesheet without subset comments has one rule per font: take it.
-			if ( '' !== $f['subset'] && $f['subset'] !== $subset ) {
-				continue;
+			// A rule with no name and no range is the font's only file: take it. Otherwise it must be for this script.
+			if ( '' !== $f['subset'] ) {
+				if ( $f['subset'] !== $subset ) {
+					continue;
+				}
+			} elseif ( '' !== $f['range'] && ( isset( $named[ strtolower( $f['family'] ) ] ) || ! self::range_has( $f['range'], self::sample( $subset ) ?: 0x41 ) ) ) {
+				continue; // a numbered piece of a large script, or a range without this script's letters
 			}
 			$w = $f['weight'];
 			// A variable font covers a range; otherwise the nearer to regular the better.
@@ -274,8 +403,8 @@ class FW_AO_Fonts {
 				$missed = true;
 				return $m[0];
 			}
-			if ( filemtime( $file ) < time() - self::REFRESH_AGE ) {
-				self::want( $remote, $dir, $url ); // the copy is still served meanwhile
+			if ( filemtime( $file ) < time() - self::REFRESH_AGE || 0 !== strpos( $css, self::marker() ) ) {
+				self::want( $remote, $dir, $url ); // too old, or made another way: the copy is still served meanwhile
 			}
 			$done[ $remote ] = true;
 			foreach ( self::pick_preloads( $css, $subset, $max ) as $p ) {
@@ -404,7 +533,7 @@ class FW_AO_Fonts {
 		if ( false === stripos( $css, '@font-face' ) || strlen( $css ) > 2097152 ) {
 			return 'the font list is not a list of fonts';
 		}
-		list( $local, $files ) = self::localise_css( $css, $remote, $url, $hosts );
+		list( $local, $files ) = self::localise_css( self::trim_css( $css, self::keep_subsets() ), $remote, $url, $hosts );
 		if ( empty( $files ) || count( $files ) > self::MAX_FILES ) {
 			return empty( $files ) ? 'the font list names no font files' : 'the font list names too many files';
 		}
@@ -432,11 +561,33 @@ class FW_AO_Fonts {
 		}
 		// Last, so the list is only served once every file it names is here.
 		$out = $dir . '/' . $key . '.css';
-		if ( false === @file_put_contents( $out . '.tmp', $local ) || ! @rename( $out . '.tmp', $out ) ) {
+		if ( false === @file_put_contents( $out . '.tmp', self::marker() . $local ) || ! @rename( $out . '.tmp', $out ) ) {
 			@unlink( $out . '.tmp' );
 			return 'the font list could not be saved';
 		}
+		self::prune( $dir );
 		return true;
+	}
+
+	/**
+	 * Remove font files no stored list names any more (the alphabets an older, untrimmed copy brought along).
+	 * A file younger than an hour is left: another list may be half-way through its download.
+	 */
+	private static function prune( $dir ) {
+		$used = '';
+		foreach ( (array) glob( $dir . '/*.css' ) as $f ) {
+			$used .= (string) @file_get_contents( $f );
+		}
+		if ( '' === $used ) {
+			return;
+		}
+		foreach ( array( 'woff2', 'woff', 'ttf', 'otf' ) as $ext ) {
+			foreach ( (array) glob( $dir . '/*.' . $ext ) as $f ) {
+				if ( false === strpos( $used, '/' . basename( $f ) . ')' ) && @filemtime( $f ) < time() - HOUR_IN_SECONDS ) {
+					@unlink( $f );
+				}
+			}
+		}
 	}
 
 	/** Remove every local font, so the next page views fetch them again. */

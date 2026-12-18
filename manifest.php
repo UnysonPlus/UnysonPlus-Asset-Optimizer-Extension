@@ -676,7 +676,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.2.14';
+$manifest['version']    = '1.2.15';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;

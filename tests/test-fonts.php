@@ -97,5 +97,24 @@ FW_AO_Fonts::clear( $dir );
 check( 'clearing removes the copies', count( glob( $dir . '/*' ) ), 0 );
 @rmdir( $dir );
 
+// --- only the site's alphabets -----------------------------------------------
+$piece = function ( $n, $range ) { return "@font-face {\n  font-family: 'Big Face';\n  font-style: normal;\n  font-weight: 400;\n  src: url(https://fonts.gstatic.com/s/big/v1/p.$n.woff2) format('woff2');\n  unicode-range: $range;\n}\n"; };
+$named = function ( $name, $file, $range ) { return "/* $name */\n@font-face {\n  font-family: 'Big Face';\n  font-style: normal;\n  font-weight: 400;\n  src: url(https://fonts.gstatic.com/s/big/v1/$file.woff2) format('woff2');\n  unicode-range: $range;\n}\n"; };
+$big = $piece( 0, 'U+25ee8, U+2f9f4' ) . $piece( 1, 'U+0041, U+4e00-4eff' ) . $named( 'cyrillic', 'cyr', 'U+0400-045F' ) . $named( 'latin-ext', 'ext', 'U+0100-02BA' ) . $named( 'latin', 'lat', 'U+0000-00FF' );
+check( 'the site keeps Latin by default', FW_AO_Fonts::keep_subsets(), array( 'latin', 'latin-ext' ) );
+$t = FW_AO_Fonts::trim_css( $big, array( 'latin', 'latin-ext' ) );
+check( 'other alphabets and numbered pieces are left out', substr_count( $t, '@font-face' ) . '|' . (int) ( false !== strpos( $t, 'lat.woff2' ) ) . (int) ( false !== strpos( $t, 'ext.woff2' ) ) . (int) ( false !== strpos( $t, 'cyr.woff2' ) ) . (int) ( false !== strpos( $t, 'p.1.woff2' ) ), '2|1100' );
+check( 'a kept alphabet stays', substr_count( FW_AO_Fonts::trim_css( $big, array( 'latin', 'latin-ext', 'cyrillic' ) ), '@font-face' ), 3 );
+check( 'asking for everything changes nothing', FW_AO_Fonts::trim_css( $big, array( '*' ) ), $big );
+check( 'a font with one unnamed file is kept', substr_count( FW_AO_Fonts::trim_css( "@font-face { font-family: 'One'; src: url(https://fonts.gstatic.com/s/one/v1/a.woff2) format('woff2'); }", array( 'latin' ) ), '@font-face' ), 1 );
+check( 'a font for another script only is kept whole', substr_count( FW_AO_Fonts::trim_css( $named( 'arabic', 'ar', 'U+0600-06FF' ), array( 'latin', 'latin-ext' ) ), '@font-face' ), 1 );
+check( 'an unnamed family is judged by its range', substr_count( FW_AO_Fonts::trim_css( str_replace( 'Big Face', 'Plain', $piece( 0, 'U+0000-00FF' ) . $piece( 1, 'U+0400-045F' ) ), array( 'latin' ) ), '@font-face' ), 1 );
+check( 'a range is read with spans and wildcards', array( FW_AO_Fonts::range_has( 'U+0000-00FF, U+0131', 0x41 ), FW_AO_Fonts::range_has( 'U+4??', 0x430 ), FW_AO_Fonts::range_has( 'U+25ee8, U+2f9f4', 0x41 ) ), array( true, true, false ) );
+list( $big_local ) = FW_AO_Fonts::localise_css( $big, 'https://fonts.googleapis.com/css2?family=Big', 'https://site.test/f', array( 'fonts.gstatic.com' ) );
+$pre = FW_AO_Fonts::pick_preloads( $big_local, 'latin', 2 );
+check( 'the Latin file is preloaded, not a numbered piece', count( $pre ) . '|' . (int) (bool) preg_match( '#-lat\.woff2$#', (string) ( $pre[0] ?? '' ) ), '1|1' );
+check( 'a stored list says how it was made', FW_AO_Fonts::marker(), '/*fw-ao-fonts ' . FW_AO_Fonts::FORMAT . ' latin,latin-ext*/' );
+check( 'and is still read with that line in front', count( FW_AO_Fonts::parse_css( FW_AO_Fonts::marker() . $big_local ) ) . '|' . FW_AO_Fonts::parse_css( FW_AO_Fonts::marker() . FW_AO_Fonts::trim_css( $big, array( 'latin' ) ) )[0]['subset'], '5|latin' );
+
 echo "\n$pass passed, $fail failed\n";
 exit( $fail ? 1 : 0 );
