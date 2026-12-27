@@ -5302,7 +5302,8 @@ JS;
 		// forces a one-time regeneration.
 		// min3: url() rebasing became root-relative for this site's own files (see
 		// resolve_relative_url()), so files written with an http:// base are rebuilt.
-		$signature = array( 'fmt:min4' );
+		// min5: a url(#id) inside a quoted data: URI is no longer rebased.
+		$signature = array( 'fmt:min5' );
 		foreach ( $items as $item ) {
 			$signature[] = $item['handle'] . '|' . $item['path'] . '|' . filemtime( $item['path'] );
 		}
@@ -5418,16 +5419,27 @@ JS;
 	private function rewrite_urls( $css, $source_url ) {
 		$source_dir_url = preg_replace( '#/[^/]*$#', '/', $source_url );
 
+		// Each url() is matched whole, quoted ones up to their closing quote, so the url(#id)
+		// inside a data: SVG (a filter, a mask) is consumed with it and never rebased.
 		return preg_replace_callback(
-			'#url\(\s*([\'"]?)([^\'")]+)\1\s*\)#i',
+			'#url\(\s*(?:"([^"]*)"|\'([^\']*)\'|(data:[^)]*|[^\'"()\s]+))\s*\)#i',
 			function ( $m ) use ( $source_dir_url ) {
-				$quote = $m[1];
-				$url   = trim( $m[2] );
+				if ( isset( $m[1] ) && '' !== $m[1] ) {
+					$quote = '"';
+					$url   = trim( $m[1] );
+				} elseif ( isset( $m[2] ) && '' !== $m[2] ) {
+					$quote = "'";
+					$url   = trim( $m[2] );
+				} else {
+					$quote = '';
+					$url   = trim( isset( $m[3] ) ? $m[3] : '' );
+				}
 
 				if ( $url === '' ) {
 					return $m[0];
 				}
-				if ( preg_match( '#^(data:|https?:|//|/|\#)#i', $url ) ) {
+				// data:, absolute and root URLs, and references to an id (#n, or %23n encoded).
+				if ( preg_match( '#^(data:|https?:|//|/|\#|%23)#i', $url ) ) {
 					return $m[0];
 				}
 
