@@ -15,6 +15,7 @@ require_once __DIR__ . '/includes/class-fw-ao-speculation.php';
 require_once __DIR__ . '/includes/class-fw-ao-edge-cache.php';
 require_once __DIR__ . '/includes/class-fw-ao-warm.php';
 require_once __DIR__ . '/includes/class-fw-ao-fonts.php';
+require_once __DIR__ . '/includes/class-fw-ao-first-paint.php';
 
 class FW_Extension_Asset_Optimizer extends FW_Extension {
 
@@ -243,6 +244,7 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		// finished HTML, so they share a single ob_start rather than nesting two.
 		if ( $this->purge_enabled() || $this->preload_lcp_enabled() || $this->hoist_styles_enabled()
 			|| $this->critical_css_enabled() || $this->inline_small_css_enabled()
+			|| $this->first_paint_enabled()
 			|| $this->avif_enabled() || $this->async_font_css_enabled() || $this->local_fonts_enabled() || $this->responsive_images_enabled() || $this->image_dimensions_enabled() || $this->delay_js_enabled() ) {
 			add_action( 'template_redirect', array( $this, 'start_purge_buffer' ), 1 );
 		}
@@ -1264,6 +1266,10 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 		}
 		if ( $this->preload_lcp_enabled() ) {
 			$html = $this->preload_lcp_image( $html );
+		}
+		// A script before the headline lets the header paint alone: hold the first paint for the headline.
+		if ( $this->first_paint_enabled() ) {
+			$html = FW_AO_First_Paint::filter( $html );
 		}
 		// Before the pass below: a font list that is now local has no link left to make non-blocking.
 		if ( $this->local_fonts_enabled() ) {
@@ -2552,6 +2558,19 @@ class FW_Extension_Asset_Optimizer extends FW_Extension {
 	/* ---------------------------------------------------------------------
 	 * LCP image preload
 	 * ------------------------------------------------------------------- */
+
+	/**
+	 * Hold the first paint until the first headline is read, on pages where a script comes before it.
+	 * On wherever the optimizer works on a page; `fw_ao_first_paint` turns it off.
+	 *
+	 * @return bool
+	 */
+	public function first_paint_enabled() {
+		if ( is_admin() || $this->request_is_editor() || $this->request_is_excluded() ) {
+			return false;
+		}
+		return (bool) apply_filters( 'fw_ao_first_paint', true );
+	}
 
 	/** Whether to emit a preload for the page's likely LCP image. */
 	public function preload_lcp_enabled() {

@@ -5,6 +5,19 @@
 /**
  * Changelog ----------------------------------------------------------------
  *
+ * 1.2.19 - Keep the first paint whole. When a page prints a script before its
+ *          first headline (an inline script, or a linked one without async or
+ *          defer), that script waits for the stylesheet and the browser may
+ *          paint the header alone, the headline following a frame or more
+ *          later. On such a page the head now gets one line,
+ *          link rel="expect" blocking="render", pointing at the headline, so
+ *          the first paint waits until the headline has been read; the headline
+ *          gets the id fw-ao-first when it has none. Nothing is added when no
+ *          script comes before the headline, when the headline is more than
+ *          64 KB into the body, or in an editor. New class FW_AO_First_Paint;
+ *          filters fw_ao_first_paint (false turns it off) and
+ *          fw_ao_first_paint_max_bytes.
+ *
  * 1.2.11 - Host web fonts on this site (CSS tab, off by default, `local_fonts`).
  *          A stylesheet link to Google Fonts or Bunny Fonts is replaced by a
  *          copy kept in uploads/unysonplus/asset-optimizer/fonts: the font
@@ -676,7 +689,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.2.18';
+$manifest['version']    = '1.2.19';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;
