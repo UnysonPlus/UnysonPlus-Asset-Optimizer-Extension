@@ -152,5 +152,53 @@ foreach ( array_merge( glob( $edir . '/fonts/*' ), glob( $edir . '/*.*' ) ) as $
 @rmdir( $edir . '/fonts' );
 @rmdir( $edir );
 
+// --- a font service named by an @import ----------------------------------------
+$idir  = sys_get_temp_dir() . '/fw-ao-imp-' . getmypid();
+$fdir  = $idir . '/fonts';
+@mkdir( $fdir, 0777, true );
+$mono  = 'https://fonts.googleapis.com/css2?family=Mono:wght@400;500&display=swap';
+$serif = 'https://fonts.googleapis.com/css2?family=Serif&display=swap';
+$list  = FW_AO_Fonts::marker() . "@font-face{font-family:'Mono';font-weight:400;src:url(https://site.test/c/fonts/m.woff2) format('woff2')}";
+check( 'imports are read in every plain form, and only a font service\'s',
+	array_map( function ( $i ) { return $i[1]; }, FW_AO_Fonts::find_imports( '@import url("' . $mono . '");@import \'' . $serif . '\';@import url(//fonts.bunny.net/css?family=a);@import url("https://example.com/a.css");@import"' . $mono . '";' ) ),
+	array( $mono, $serif, 'https://fonts.bunny.net/css?family=a', $mono ) );
+check( 'an import with a condition is left out', FW_AO_Fonts::find_imports( '@import url("' . $mono . '") screen;@import url("' . $serif . '") layer(x);' ), array() );
+check( 'the statement is returned whole, semicolons in the address included', FW_AO_Fonts::find_imports( 'a{b:c}@import url("' . $mono . '");d{e:f}' )[0][0], '@import url("' . $mono . '");' );
+
+$sheet = '@charset "UTF-8";@import url("' . $mono . '");.a{color:red}';
+file_put_contents( $idir . '/purged-abc123.css', $sheet );
+file_put_contents( $idir . '/combined-def456.css', '.b{color:blue}' );
+$ipage = '<html><head><link rel="stylesheet" href="https://site.test/c/purged-abc123.css?ver=2" media="all"><link rel="stylesheet" href="https://site.test/c/combined-def456.css" media="all"></head><body><h1>Hi</h1></body></html>';
+check( 'with no copy yet the stylesheet link is left as it is', FW_AO_Fonts::filter( $ipage, $fdir, 'https://site.test/c/fonts' ), $ipage );
+check( 'and no copy of the stylesheet is written', is_file( $idir . '/purged-abc123-lf.css' ), false );
+file_put_contents( $fdir . '/' . FW_AO_Fonts::key( $mono ) . '.css', $list );
+$iout = FW_AO_Fonts::filter( $ipage, $fdir, 'https://site.test/c/fonts' );
+check( 'with a copy the page links the stylesheet without its import, the font list before it',
+	(bool) preg_match( '#<style id="fw-ao-fonts-' . FW_AO_Fonts::key( $mono ) . '">[^<]*@font-face[^<]*</style><link rel="stylesheet" href="https://site\.test/c/purged-abc123-lf\.css\?ver=2" media="all">#', $iout ), true );
+check( 'the copy is the stylesheet minus the import', (string) @file_get_contents( $idir . '/purged-abc123-lf.css' ), '@charset "UTF-8";.a{color:red}' );
+check( 'a stylesheet with no import keeps its link', substr_count( $iout, 'combined-def456.css"' ), 1 );
+check( 'the original stylesheet is not changed', file_get_contents( $idir . '/purged-abc123.css' ), $sheet );
+check( 'a second run over the result changes nothing', FW_AO_Fonts::filter( $iout, $fdir, 'https://site.test/c/fonts' ), $iout );
+
+file_put_contents( $idir . '/combined-aaa111.css', '@import url("' . $mono . '");@import url("' . $serif . '");.c{d:e}' );
+$two = '<html><head><link rel="stylesheet" href="https://site.test/c/combined-aaa111.css"></head><body></body></html>';
+check( 'a stylesheet is swapped only when every list it imports is here', FW_AO_Fonts::filter( $two, $fdir, 'https://site.test/c/fonts' ), $two );
+
+$pre = '<html><head><link rel="preload" as="style" href="https://site.test/c/purged-abc123.css" onload="this.rel=\'stylesheet\'"><noscript><link rel="stylesheet" href="https://site.test/c/purged-abc123.css"></noscript></head><body></body></html>';
+$pout = FW_AO_Fonts::filter( $pre, $fdir, 'https://site.test/c/fonts' );
+check( 'a stylesheet loaded late is swapped too, with its no-script copy', array( substr_count( $pout, 'purged-abc123-lf.css' ), substr_count( $pout, 'purged-abc123.css' ), substr_count( $pout, 'fw-ao-fonts-' ) ), array( 2, 0, 1 ) );
+
+$spage = '<html><head><style id="x">@import url("' . $mono . '");@import url("' . $serif . '");body{margin:0}</style></head><body></body></html>';
+$sout  = FW_AO_Fonts::filter( $spage, $fdir, 'https://site.test/c/fonts' );
+check( 'in a style block the list that is here replaces its import, the other import stays',
+	array( false !== strpos( $sout, '</style><style id="x">@import url("' . $serif . '");body{margin:0}</style>' ), substr_count( $sout, 'family=Mono' ), substr_count( $sout, "font-family:'Mono'" ) ), array( true, 0, 1 ) );
+$both = str_replace( '</head>', '<link rel="stylesheet" href="https://site.test/c/purged-abc123.css"></head>', '<html><head><style>@import "' . $mono . '";p{x:y}</style></head><body></body></html>' );
+check( 'the same list named twice is put in the page once', substr_count( FW_AO_Fonts::filter( $both, $fdir, 'https://site.test/c/fonts' ), "font-family:'Mono'" ), 1 );
+$other = '<html><head><link rel="stylesheet" href="https://site.test/themes/x/purged-abc123.css"></head><body></body></html>';
+check( 'a file outside the optimizer\'s folder is not touched', FW_AO_Fonts::filter( $other, $fdir, 'https://site.test/c/fonts' ), $other );
+foreach ( array_merge( glob( $fdir . '/*' ), glob( $idir . '/*.*' ) ) as $f ) { @unlink( $f ); }
+@rmdir( $fdir );
+@rmdir( $idir );
+
 echo "\n$pass passed, $fail failed\n";
 exit( $fail ? 1 : 0 );

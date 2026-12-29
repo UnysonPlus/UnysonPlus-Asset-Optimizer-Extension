@@ -5,6 +5,18 @@
 /**
  * Changelog ----------------------------------------------------------------
  *
+ * 1.2.20 - Host web fonts on this site: fonts named by an @import are covered
+ *          too. FW_AO_Fonts::filter() now also reads the @import statements of
+ *          the page's style blocks and of this extension's own combined and
+ *          trimmed stylesheets. When a local copy of the font list exists, the
+ *          import is removed and the list goes into the page before it; for a
+ *          stylesheet file the page links a copy without the import, named
+ *          with -lf before .css, made once and cleared with the other cache
+ *          files. A file is swapped only when every list it imports is local.
+ *          Left alone: an import with a media, layer or supports condition,
+ *          and an import inside a stylesheet the optimizer does not process.
+ *          Filter fw_ao_local_fonts_imports (bool) switches it off.
+ *
  * 1.2.19 - Keep the first paint whole. When a page prints a script before its
  *          first headline (an inline script, or a linked one without async or
  *          defer), that script waits for the stylesheet and the browser may
@@ -689,7 +701,7 @@ $manifest['description'] = __(
 	'fw'
 );
 
-$manifest['version']    = '1.2.19';
+$manifest['version']    = '1.2.20';
 $manifest['github_update'] = 'UnysonPlus/UnysonPlus-Asset-Optimizer-Extension';
 $manifest['display']    = true;
 $manifest['standalone'] = true;

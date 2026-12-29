@@ -29,8 +29,11 @@
  *               a face drawn for Japanese comes as over a hundred files, and a
  *               site written in English needs one or two of them.
  *
- * Only stylesheet links are handled. A font service named by an @import inside
- * a CSS file, or loaded by a script, is left alone.
+ * A font service named by an @import is handled too, where the page shows it:
+ * inside a <style> block, and at the top of one of this extension's own combined
+ * or trimmed stylesheets (the import is taken out of a copy of that file, named
+ * "...-lf.css", and the page links the copy). An @import inside any other CSS
+ * file, one with a media condition, or a font loaded by a script is left alone.
  */
 if ( ! class_exists( 'FW_AO_Fonts' ) ) :
 class FW_AO_Fonts {
@@ -490,7 +493,15 @@ class FW_AO_Fonts {
 			return $html;
 		}
 		$alt = implode( '|', array_map( function ( $h ) { return preg_quote( $h, '#' ); }, array_keys( $services ) ) );
-		if ( ! preg_match( '#(?:' . $alt . ')#i', $html ) ) {
+		// This extension's own stylesheets, which may start with an @import the page itself does not show.
+		$cache_dir = dirname( $dir );
+		$cache_url = (string) substr( $url, 0, (int) strrpos( $url, '/' ) );
+		$sheets    = '' === $cache_url ? '' : '#<link\b[^>]*\bhref=([\'"])' . preg_quote( $cache_url, '#' ) . '/((?:combined|purged)-[A-Za-z0-9]+\.css)(?:\?[^\'"]*)?\1[^>]*>#i';
+		/** @param bool $on Whether a font service named by an @import is made local too. */
+		if ( ! apply_filters( 'fw_ao_local_fonts_imports', true ) ) {
+			$sheets = '';
+		}
+		if ( ! preg_match( '#(?:' . $alt . ')#i', $html ) && ( '' === $sheets || ! preg_match( $sheets, $html ) ) ) {
 			return $html;
 		}
 
@@ -521,36 +532,84 @@ class FW_AO_Fonts {
 			if ( '' === $remote ) {
 				return $m[0];
 			}
-			$file = $dir . '/' . self::key( $remote ) . '.css';
-			if ( ! is_file( $file ) ) {
-				$missed = true;
-				self::want( $remote, $dir, $url );
-				return $m[0];
-			}
-			if ( isset( $done[ $remote ] ) ) {
-				return ''; // the same list twice
-			}
-			$css = (string) @file_get_contents( $file );
-			if ( '' === $css ) {
-				$missed = true;
-				return $m[0];
-			}
-			if ( filemtime( $file ) < time() - self::REFRESH_AGE || 0 !== strpos( $css, self::marker() ) ) {
-				self::want( $remote, $dir, $url ); // too old, or made another way: the copy is still served meanwhile
-			}
-			$done[ $remote ] = true;
-			foreach ( self::pick_preloads( $css, $subset, $max ) as $p ) {
-				if ( count( $preloads ) < $max && ! in_array( $p, $preloads, true ) ) {
-					$preloads[] = $p;
-				}
-			}
-			if ( strlen( $css ) <= self::INLINE_MAX ) {
-				return '<style id="fw-ao-fonts-' . self::key( $remote ) . '">' . str_replace( '</', '<\/', $css ) . '</style>';
-			}
-			return '<link rel="stylesheet" href="' . esc_url( $url . '/' . self::key( $remote ) . '.css' ) . '" media="all">';
+			$local = self::swap( $remote, $dir, $url, $done, $missed, $preloads, $max, $subset );
+			return null === $local ? $m[0] : $local;
 		}, $work );
 		if ( null === $work ) {
 			return $html;
+		}
+
+		// A font service named by an @import: in a <style> block of the page...
+		$renamed = array(); // stylesheet name => the name of its copy without the imports
+		if ( '' !== $sheets || apply_filters( 'fw_ao_local_fonts_imports', true ) ) {
+			$next = preg_replace_callback( '#(<style\b[^>]*>)(.*?)(</style>)#is', function ( $m ) use ( $dir, $url, &$done, &$missed, &$preloads, $max, $subset ) {
+				if ( false === stripos( $m[2], '@import' ) ) {
+					return $m[0];
+				}
+				$css    = $m[2];
+				$before = '';
+				foreach ( self::find_imports( $css ) as $imp ) {
+					$local = self::swap( $imp[1], $dir, $url, $done, $missed, $preloads, $max, $subset );
+					if ( null !== $local ) {
+						$css     = str_replace( $imp[0], '', $css );
+						$before .= $local;
+					}
+				}
+				return $before . $m[1] . $css . $m[3];
+			}, $work );
+			if ( null !== $next ) {
+				$work = $next;
+			}
+		}
+		// ...and at the top of one of this extension's own stylesheets.
+		if ( '' !== $sheets ) {
+			$next = preg_replace_callback( $sheets, function ( $m ) use ( $dir, $url, $cache_dir, &$done, &$missed, &$preloads, &$renamed, $max, $subset ) {
+				if ( ! preg_match( '#\brel=([\'"])stylesheet\1#i', $m[0] ) && ! ( preg_match( '#\brel=([\'"])preload\1#i', $m[0] ) && preg_match( '#\bas=([\'"])style\1#i', $m[0] ) ) ) {
+					return $m[0];
+				}
+				$name = $m[2];
+				if ( isset( $renamed[ $name ] ) ) {
+					return str_replace( '/' . $name, '/' . $renamed[ $name ], $m[0] ); // the same file again (a preload and its stylesheet)
+				}
+				$file = $cache_dir . '/' . $name;
+				$head = self::head( $file );
+				if ( '' === $head || false === stripos( $head, '@import' ) ) {
+					return $m[0];
+				}
+				$imports = self::find_imports( $head );
+				if ( empty( $imports ) ) {
+					return $m[0];
+				}
+				// Every font list the file imports has to be here first: half a swap would still wait for the service.
+				foreach ( $imports as $imp ) {
+					$copy = $dir . '/' . self::key( $imp[1] ) . '.css';
+					if ( ! is_file( $copy ) || ! filesize( $copy ) ) {
+						$missed = true;
+						self::want( $imp[1], $dir, $url );
+						return $m[0];
+					}
+				}
+				$lf = substr( $name, 0, -4 ) . '-lf.css';
+				if ( ! is_file( $cache_dir . '/' . $lf ) ) {
+					$css = (string) @file_get_contents( $file );
+					foreach ( self::find_imports( $css ) as $imp ) {
+						$css = str_replace( $imp[0], '', $css );
+					}
+					if ( '' === $css || false === @file_put_contents( $cache_dir . '/' . $lf . '.tmp', $css ) || ! @rename( $cache_dir . '/' . $lf . '.tmp', $cache_dir . '/' . $lf ) ) {
+						@unlink( $cache_dir . '/' . $lf . '.tmp' );
+						return $m[0];
+					}
+				}
+				$before = '';
+				foreach ( $imports as $imp ) {
+					$before .= (string) self::swap( $imp[1], $dir, $url, $done, $missed, $preloads, $max, $subset );
+				}
+				$renamed[ $name ] = $lf;
+				return $before . str_replace( '/' . $name, '/' . $lf, $m[0] );
+			}, $work );
+			if ( null !== $next ) {
+				$work = $next;
+			}
 		}
 
 		if ( $done ) {
@@ -575,6 +634,9 @@ class FW_AO_Fonts {
 		}
 
 		foreach ( $held as $i => $block ) {
+			foreach ( $renamed as $name => $lf ) {
+				$block = str_replace( '/' . $name, '/' . $lf, $block ); // the no-script copy of a stylesheet that was swapped
+			}
 			if ( $done ) {
 				// A no-script copy of a link that is now local.
 				$block = preg_replace_callback( $pattern, function ( $m ) use ( $done ) {
@@ -587,6 +649,82 @@ class FW_AO_Fonts {
 			$work = str_replace( '<!--fw-ao-fns-' . $i . '-->', $block, $work );
 		}
 		return $work;
+	}
+
+	/**
+	 * The local copy of one font list, as it goes into the page.
+	 *
+	 * @return string|null The markup ('' when this list is already in the page), or null when there is no copy yet.
+	 */
+	private static function swap( $remote, $dir, $url, &$done, &$missed, &$preloads, $max, $subset ) {
+		$file = $dir . '/' . self::key( $remote ) . '.css';
+		if ( ! is_file( $file ) ) {
+			$missed = true;
+			self::want( $remote, $dir, $url );
+			return null;
+		}
+		if ( isset( $done[ $remote ] ) ) {
+			return ''; // the same list twice
+		}
+		$css = (string) @file_get_contents( $file );
+		if ( '' === $css ) {
+			$missed = true;
+			return null;
+		}
+		if ( filemtime( $file ) < time() - self::REFRESH_AGE || 0 !== strpos( $css, self::marker() ) ) {
+			self::want( $remote, $dir, $url ); // too old, or made another way: the copy is still served meanwhile
+		}
+		$done[ $remote ] = true;
+		foreach ( self::pick_preloads( $css, $subset, $max ) as $p ) {
+			if ( count( $preloads ) < $max && ! in_array( $p, $preloads, true ) ) {
+				$preloads[] = $p;
+			}
+		}
+		if ( strlen( $css ) <= self::INLINE_MAX ) {
+			return '<style id="fw-ao-fonts-' . self::key( $remote ) . '">' . str_replace( '</', '<\/', $css ) . '</style>';
+		}
+		return '<link rel="stylesheet" href="' . esc_url( $url . '/' . self::key( $remote ) . '.css' ) . '" media="all">';
+	}
+
+	/**
+	 * The @import statements of a stylesheet that name a font service.
+	 *
+	 * Only a plain import is listed: one with a media, layer or supports condition after the address
+	 * cannot be replaced by the list itself, so it is left alone.
+	 *
+	 * @param string $css
+	 * @return array[] One entry per statement: the statement as written, then the normalised address.
+	 */
+	public static function find_imports( $css ) {
+		$out = array();
+		if ( ! preg_match_all( '#@import\s*(?:url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)\s\'"]*))\s*\)|"([^"]*)"|\'([^\']*)\')\s*;#i', (string) $css, $m, PREG_SET_ORDER ) ) {
+			return $out;
+		}
+		foreach ( $m as $r ) {
+			$addr = '';
+			for ( $i = 1; $i <= 5; $i++ ) {
+				if ( isset( $r[ $i ] ) && '' !== $r[ $i ] ) {
+					$addr = $r[ $i ];
+					break;
+				}
+			}
+			$remote = self::normalise_url( $addr );
+			if ( '' !== $remote ) {
+				$out[] = array( $r[0], $remote );
+			}
+		}
+		return $out;
+	}
+
+	/** The start of a stylesheet file, where its imports are. */
+	private static function head( $file ) {
+		$h = is_file( $file ) ? @fopen( $file, 'rb' ) : false;
+		if ( ! $h ) {
+			return '';
+		}
+		$head = (string) fread( $h, 8192 );
+		fclose( $h );
+		return $head;
 	}
 
 	/** Ask for a local copy of this font list, once the page has been sent. */
