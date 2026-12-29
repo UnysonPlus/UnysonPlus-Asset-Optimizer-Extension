@@ -173,8 +173,14 @@ class FW_AO_Avif {
 		if ( file_exists( $out ) && filemtime( $out ) >= max( filemtime( $path ), self::quality_changed_at() ) ) {
 			return true;
 		}
-		if ( file_exists( $path . '.noavif' ) ) {
-			return false;
+		// The "not worth it" marker goes stale the same way: it records the verdict for
+		// one quality (and one source file). After either changes, try again once.
+		$mark = $path . '.noavif';
+		if ( file_exists( $mark ) ) {
+			if ( filemtime( $mark ) >= max( filemtime( $path ), self::quality_changed_at() ) ) {
+				return false;
+			}
+			@unlink( $mark );
 		}
 
 		$editor = wp_get_image_editor( $path );
@@ -319,11 +325,11 @@ class FW_AO_Avif {
 	 * Convert up to a time budget: the explicit queue first, then the library walk.
 	 *
 	 * @param int|null $budget Seconds. Null uses the filtered default.
-	 * @return array { converted:int, attachments:int, queue_left:int, done:bool }
+	 * @return array { converted:int, attachments:int, queue_left:int, checked:int, done:bool }
 	 */
 	public static function run_queue( $budget = null ) {
 		if ( ! self::supported() ) {
-			return array( 'converted' => 0, 'attachments' => 0, 'queue_left' => 0, 'done' => true );
+			return array( 'converted' => 0, 'attachments' => 0, 'queue_left' => 0, 'checked' => 0, 'done' => true );
 		}
 		/** Filters how many seconds one AVIF background run may spend encoding. */
 		$budget = null === $budget ? (int) apply_filters( 'fw:ext:asset-optimizer:avif_budget_seconds', 12 ) : (int) $budget;
@@ -332,6 +338,7 @@ class FW_AO_Avif {
 
 		$converted = 0;
 		$done_atts = 0;
+		$checked   = 0; // files or attachments looked at: tells a caller the run moved on
 
 		// 0. Individual files waiting (the theme's responsive crops).
 		$paths = get_option( self::PATH_QUEUE_OPTION, array() );
@@ -341,6 +348,7 @@ class FW_AO_Avif {
 			if ( self::make( $p ) ) {
 				$converted++;
 			}
+			$checked++;
 			update_option( self::PATH_QUEUE_OPTION, $paths, false );
 		}
 
@@ -349,7 +357,17 @@ class FW_AO_Avif {
 		$queue = is_array( $queue ) ? $queue : array();
 		while ( $queue && microtime( true ) < $until ) {
 			$id         = (int) array_shift( $queue );
-			$converted += self::convert_attachment( $id, $until );
+			$complete   = true;
+			$converted += self::convert_attachment( $id, $until, $complete );
+			$checked++;
+			if ( ! $complete ) {
+				// Out of time part-way through its sizes: keep it first in line, so the
+				// next run finishes it. Dropping it here left pages with some widths in
+				// AVIF and some not, and an image is only served as AVIF with all of them.
+				array_unshift( $queue, $id );
+				update_option( self::QUEUE_OPTION, $queue, false );
+				break;
+			}
 			$done_atts++;
 			update_option( self::QUEUE_OPTION, $queue, false );
 		}
@@ -361,6 +379,7 @@ class FW_AO_Avif {
 		if ( microtime( true ) < $until ) {
 			$swept      = self::sweep_crops( $until );
 			$converted += $swept['converted'];
+			$checked   += $swept['checked'];
 			$sweep_done = $swept['done'];
 		}
 
@@ -381,7 +400,12 @@ class FW_AO_Avif {
 					$done = true;
 					break;
 				}
-				$converted += self::convert_attachment( $id, $until );
+				$complete   = true;
+				$converted += self::convert_attachment( $id, $until, $complete );
+				$checked++;
+				if ( ! $complete ) {
+					break; // the cursor stays before it: the next run finishes its sizes
+				}
 				$done_atts++;
 				$cursor = $id;
 				update_option( self::CURSOR_OPTION, $cursor, false );
@@ -392,6 +416,7 @@ class FW_AO_Avif {
 			'converted'   => $converted,
 			'attachments' => $done_atts,
 			'queue_left'  => count( $queue ) + count( $paths ),
+			'checked'     => $checked,
 			'done'        => $done && $sweep_done,
 		);
 	}
@@ -413,21 +438,22 @@ class FW_AO_Avif {
 	 * the next run carries on rather than re-checking from the top.
 	 *
 	 * @param float $until microtime deadline
-	 * @return array { converted:int, done:bool }
+	 * @return array { converted:int, checked:int, done:bool }
 	 */
 	private static function sweep_crops( $until ) {
 		$dir = self::crops_dir();
 		if ( ! is_dir( $dir ) ) {
-			return array( 'converted' => 0, 'done' => true );
+			return array( 'converted' => 0, 'checked' => 0, 'done' => true );
 		}
 		$after     = (string) get_option( self::SWEEP_OPTION, '' );
 		$converted = 0;
+		$checked   = 0;
 		$last      = $after;
 		$seen_any  = false;
 
 		$names = scandir( $dir );
 		if ( false === $names ) {
-			return array( 'converted' => 0, 'done' => true );
+			return array( 'converted' => 0, 'checked' => 0, 'done' => true );
 		}
 		sort( $names );
 		foreach ( $names as $name ) {
@@ -444,6 +470,7 @@ class FW_AO_Avif {
 			if ( self::make( $dir . '/' . $name ) ) {
 				$converted++;
 			}
+			$checked++;
 			$last = $name;
 			update_option( self::SWEEP_OPTION, $last, false );
 		}
@@ -454,7 +481,7 @@ class FW_AO_Avif {
 		if ( $done && '' !== $after ) {
 			update_option( self::SWEEP_OPTION, '', false );
 		}
-		return array( 'converted' => $converted, 'done' => $done );
+		return array( 'converted' => $converted, 'checked' => $checked, 'done' => $done );
 	}
 
 	/**
@@ -462,15 +489,22 @@ class FW_AO_Avif {
 	 * (the next run picks the rest up, because make() skips what already exists).
 	 *
 	 * @param int        $attachment_id
-	 * @param float|null $until microtime deadline
+	 * @param float|null $until    microtime deadline
+	 * @param bool|null  $complete Set to false when the deadline cut it short, else true.
 	 * @return int files written
 	 */
-	public static function convert_attachment( $attachment_id, $until = null ) {
-		$made = 0;
+	public static function convert_attachment( $attachment_id, $until = null, &$complete = null ) {
+		$made     = 0;
+		$complete = true;
+		$first    = true;
 		foreach ( self::attachment_files( $attachment_id ) as $f ) {
-			if ( null !== $until && microtime( true ) >= $until ) {
+			// Always look at one file, so a run that starts an attachment moves it on
+			// even when the deadline is already close.
+			if ( ! $first && null !== $until && microtime( true ) >= $until ) {
+				$complete = false;
 				break;
 			}
+			$first = false;
 			if ( self::make( $f ) ) {
 				$made++;
 			}
@@ -633,26 +667,42 @@ class FW_AO_Avif {
 	}
 
 	/**
-	 * Turn a srcset value into its AVIF twin, or false when any candidate lacks one.
+	 * Turn a srcset value into its AVIF twin.
+	 *
+	 * A width whose AVIF copy is missing (the encoder kept the original because the
+	 * copy came out no smaller, or the copy is not made yet) is left out, and the
+	 * rest are still offered. The largest candidate must have its copy, though: a
+	 * browser chooses from the AVIF source alone, so without the largest one a wide
+	 * screen would get a smaller picture stretched. Returns false then, and when no
+	 * candidate has a copy.
 	 *
 	 * @param string $srcset
 	 * @return string|false
 	 */
 	private static function avif_srcset( $srcset ) {
-		$parts = array();
+		$parts    = array();
+		$top      = -1.0;
+		$top_avif = false;
 		foreach ( explode( ',', $srcset ) as $candidate ) {
 			$candidate = trim( $candidate );
 			if ( '' === $candidate ) {
 				continue;
 			}
 			$bits = preg_split( '/\s+/', $candidate, 2 );
+			$desc = isset( $bits[1] ) ? trim( $bits[1] ) : '';
+			$rank = preg_match( '/^([0-9]*\.?[0-9]+)[wx]$/i', $desc, $d ) ? (float) $d[1] : 1.0;
 			$avif = self::existing_url( html_entity_decode( $bits[0], ENT_QUOTES ) );
-			if ( false === $avif ) {
-				return false;
+			if ( $rank > $top ) {
+				$top      = $rank;
+				$top_avif = false !== $avif;
+			} elseif ( $rank === $top && false !== $avif ) {
+				$top_avif = true;
 			}
-			$parts[] = trim( $avif . ' ' . ( isset( $bits[1] ) ? $bits[1] : '' ) );
+			if ( false !== $avif ) {
+				$parts[] = trim( $avif . ' ' . $desc );
+			}
 		}
-		return $parts ? implode( ', ', $parts ) : false;
+		return ( $parts && $top_avif ) ? implode( ', ', $parts ) : false;
 	}
 
 	/**
@@ -705,26 +755,12 @@ class FW_AO_Avif {
 			return self::picture_sources( $tag );
 		}
 
-		// Prefer srcset, so the AVIF source offers the same set of widths.
+		// Prefer srcset, so the AVIF source offers the widths that have a copy.
 		$avif_srcset = '';
-		if ( preg_match( '/\ssrcset\s*=\s*(["\'])(.*?)\1/is', $tag, $s ) ) {
-			$parts = array();
-			$any   = false;
-			foreach ( explode( ',', $s[2] ) as $candidate ) {
-				$candidate = trim( $candidate );
-				if ( '' === $candidate ) {
-					continue;
-				}
-				$bits = preg_split( '/\s+/', $candidate, 2 );
-				$avif = self::existing_url( $bits[0] );
-				if ( false === $avif ) {
-					return $tag; // one width has no AVIF: don't offer a partial set
-				}
-				$any     = true;
-				$parts[] = trim( $avif . ' ' . ( isset( $bits[1] ) ? $bits[1] : '' ) );
-			}
-			if ( $any ) {
-				$avif_srcset = implode( ', ', $parts );
+		if ( preg_match( '/\ssrcset\s*=\s*(["\'])(.*?)\1/is', $tag, $s ) && '' !== trim( $s[2] ) ) {
+			$avif_srcset = self::avif_srcset( $s[2] );
+			if ( false === $avif_srcset ) {
+				return $tag; // no copy of the largest width: keep the original set
 			}
 		}
 		if ( '' === $avif_srcset ) {

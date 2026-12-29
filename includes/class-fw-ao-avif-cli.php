@@ -68,15 +68,18 @@ class FW_AO_Avif_CLI {
 		$done      = 0;
 		$started   = microtime( true );
 
-		// One attachment at a time, with no deadline, so a run finishes what it starts.
+		// Short passes, repeated until everything is done. A pass may finish no whole
+		// attachment (it was working through the theme's crops, or through one image
+		// with many sizes): that is progress, not the end. Stop only when the work is
+		// done, the limit is reached, or a pass looked at nothing at all.
 		while ( true ) {
-			$result = FW_AO_Avif::run_queue( 1 );
+			$result = FW_AO_Avif::run_queue( 5 );
 			$files += $result['converted'];
 			$done  += $result['attachments'];
 			if ( $result['attachments'] ) {
 				$progress->tick( $result['attachments'] );
 			}
-			if ( ! $result['attachments'] || $result['done'] || ( $limit && $done >= $limit ) ) {
+			if ( $result['done'] || empty( $result['checked'] ) || ( $limit && $done >= $limit ) ) {
 				break;
 			}
 		}
